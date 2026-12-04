@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     unit_max_chars: int = 2400
     graph_path: Path = Path("../vector_store/graph.json")
     extract_cache_path: Path = Path("../vector_store/extract_cache.jsonl")
-    extract_model: str = ""  # defaults to openai_chat_model when empty
+    extract_model: str = "gpt-4o-mini"  # bulk graph extraction/reports: cheap model; empty = use chat model
     extract_workers: int = 8
     community_max_summaries: int = 120
     graph_expand_candidates: int = 12
@@ -53,7 +53,7 @@ class Settings(BaseSettings):
     global_reduce_chars: int = 6000
     retrieval_top_k: int = 8
 
-    openai_chat_model: str = "gpt-4o-mini"
+    openai_chat_model: str = "gpt-5.6-luna"
     # Only sent to reasoning models (gpt-5*, o-series). "low" keeps latency/cost down.
     openai_reasoning_effort: str = "low"
     openai_vision_model: str = "gpt-4o-mini"

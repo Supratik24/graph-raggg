@@ -53,7 +53,7 @@ if [[ "$POOL_ID" == "None" || -z "$POOL_ID" ]]; then
     --mfa-configuration OFF \
     --policies 'PasswordPolicy={MinimumLength=10,RequireUppercase=true,RequireLowercase=true,RequireNumbers=true,RequireSymbols=false,TemporaryPasswordValidityDays=7}' \
     --account-recovery-setting 'RecoveryMechanisms=[{Priority=1,Name=verified_email}]' \
-    --verification-message-template 'DefaultEmailOption=CONFIRM_WITH_CODE,EmailSubject=Your Vaidya verification code,EmailMessage=Your Vaidya verification code is {####}' \
+    --verification-message-template '{"DefaultEmailOption":"CONFIRM_WITH_CODE","EmailSubject":"Your Vaidya verification code","EmailMessage":"Your Vaidya verification code is {####}"}' \
     --admin-create-user-config AllowAdminCreateUserOnly=false \
     --email-configuration EmailSendingAccount=COGNITO_DEFAULT \
     --schema 'Name=email,AttributeDataType=String,Required=true,Mutable=true' \
@@ -116,7 +116,10 @@ if [[ -n "$SECRETS_FILE" ]]; then
   say "Secrets Manager secret '${SECRET_NAME}'"
   [[ -f "$SECRETS_FILE" ]] || { echo "secrets file not found: $SECRETS_FILE" >&2; exit 1; }
   # Validate it is a JSON object containing OPENAI_API_KEY, without printing any value.
-  PY="$(command -v python3 || command -v python || true)"
+  PY=""
+  for cand in python3 python py; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import json" >/dev/null 2>&1; then PY="$cand"; break; fi
+  done
   [[ -n "$PY" ]] || { echo "python is needed to validate the secrets file" >&2; exit 1; }
   "$PY" - "$SECRETS_FILE" <<'PYEOF'
 import json, sys
