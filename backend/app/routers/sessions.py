@@ -1,29 +1,40 @@
 from __future__ import annotations
 
+import logging
+import re
 import uuid
 import shutil
+from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+import anyio
+from fastapi.concurrency import iterate_in_threadpool
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app import chroma_store
 from app.config import settings
-from app.db.session import get_db
+from app.db.session import get_db, get_session_factory
 from app.models.chat import ChatMessage, ChatSession
 from app.models.session_upload import SessionUpload
-from app.services.auth import AuthUser, require_clerk_user, verify_session_user
+from app.services.auth import AuthUser, require_user, verify_session_user
+from app.services.chat_orchestrator import ChatOrchestrator, to_sse, GENERIC_ERROR
 from app.services.chat_repository import ChatRepository
 from app.services.chat_turn import run_chat_turn
+from app.services.rate_limit import rate_limited
 from app.services.prescription_upload_service import save_upload_queued
 from app.services.upload_jobs import upload_job_runner
 from app.services.upload_storage import upload_file_url
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/sessions", tags=["sessions"])
+MAX_FILES_PER_REQUEST = 5
+MAX_MESSAGES_RETURNED = 500
+_LANG_RE = re.compile(r"^[A-Za-z]{2,12}([-_][A-Za-z0-9]{2,8})?$")
 chat_repo = ChatRepository()
 
 
@@ -57,9 +68,9 @@ class MessageItem(BaseModel):
 
 
 class SessionChatRequest(BaseModel):
-    content: str = Field(min_length=1, max_length=32000)
-    language: str | None = None
-    upload_ids: list[str] | None = None
+    content: str = Field(min_length=1, max_length=8000)
+    language: str | None = Field(default=None, max_length=16, pattern=r"^[A-Za-z]{2,12}([-_][A-Za-z0-9]{2,8})?$")
+    upload_ids: list[str] | None = Field(default=None, max_length=10)
 
 
 class SessionUploadItem(BaseModel):
@@ -105,7 +116,7 @@ class SessionChatResponse(BaseModel):
 @router.post("/", response_model=CreateSessionResponse)
 def create_session(
     body: CreateSessionRequest,
-    auth_user: AuthUser = Depends(require_clerk_user),
+    auth_user: AuthUser = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     title = (body.title or "").strip() or "New chat"
@@ -114,7 +125,7 @@ def create_session(
             select(ChatSession)
             .outerjoin(ChatMessage, ChatMessage.session_id == ChatSession.id)
             .where(
-                ChatSession.clerk_user_id == auth_user.clerk_user_id,
+                ChatSession.clerk_user_id == auth_user.user_id,
                 ChatSession.title.in_(["New chat", "Untitled chat"]),
             )
             .group_by(ChatSession.id)
@@ -128,7 +139,7 @@ def create_session(
                 title=existing.title or "New chat",
                 created_at=existing.created_at,
             )
-    s = ChatSession(title=title, clerk_user_id=auth_user.clerk_user_id)
+    s = ChatSession(title=title, clerk_user_id=auth_user.user_id)
     db.add(s)
     db.commit()
     db.refresh(s)
@@ -141,15 +152,15 @@ def create_session(
 
 @router.get("/", response_model=list[SessionListItem])
 def list_sessions(
-    auth_user: AuthUser = Depends(require_clerk_user),
+    auth_user: AuthUser = Depends(require_user),
     db: Session = Depends(get_db),
-    limit: int = 50,
+    limit: int = Query(default=50, ge=1, le=100),
 ):
     stmt = (
         select(ChatSession)
-        .where(ChatSession.clerk_user_id == auth_user.clerk_user_id)
+        .where(ChatSession.clerk_user_id == auth_user.user_id)
         .order_by(ChatSession.updated_at.desc(), ChatSession.created_at.desc())
-        .limit(min(limit, 100))
+        .limit(limit)
     )
     rows = db.scalars(stmt).all()
     return [
@@ -166,7 +177,7 @@ def list_sessions(
 @router.delete("/{session_id}", status_code=204)
 def delete_session(
     session_id: uuid.UUID,
-    auth_user: AuthUser = Depends(require_clerk_user),
+    auth_user: AuthUser = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     sess = db.get(ChatSession, session_id)
@@ -190,14 +201,14 @@ def delete_session(
 @router.get("/{session_id}/messages", response_model=list[MessageItem])
 def get_messages(
     session_id: uuid.UUID,
-    auth_user: AuthUser = Depends(require_clerk_user),
+    auth_user: AuthUser = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     sess = db.get(ChatSession, session_id)
     if sess is None:
         raise HTTPException(status_code=404, detail="Session not found")
     verify_session_user(sess, auth_user)
-    rows = chat_repo.load_owned_messages(db, session_id, auth_user.clerk_user_id)
+    rows = chat_repo.load_owned_messages(db, session_id, auth_user.user_id)[-MAX_MESSAGES_RETURNED:]
     return [
         MessageItem(
             id=str(m.id),
@@ -214,8 +225,8 @@ def get_messages(
 def session_upload_files(
     session_id: uuid.UUID,
     files: list[UploadFile] = File(..., description="Prescription images or PDFs"),
-    context: str = Form(default=""),
-    auth_user: AuthUser = Depends(require_clerk_user),
+    context: str = Form(default="", max_length=2000),
+    auth_user: AuthUser = Depends(rate_limited("upload", 10)),
     db: Session = Depends(get_db),
 ):
     sess = db.get(ChatSession, session_id)
@@ -224,9 +235,20 @@ def session_upload_files(
     verify_session_user(sess, auth_user)
     if not files:
         raise HTTPException(status_code=400, detail="No files provided")
+    if len(files) > MAX_FILES_PER_REQUEST:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most {MAX_FILES_PER_REQUEST} files per upload",
+        )
     results: list[SessionUploadItem] = []
     for f in files:
-        raw = f.file.read()
+        limit = settings.max_upload_mb * 1024 * 1024
+        raw = f.file.read(limit + 1)
+        if len(raw) > limit:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds max size of {settings.max_upload_mb} MB",
+            )
         if not raw:
             raise HTTPException(status_code=400, detail=f"Empty file: {f.filename}")
         try:
@@ -239,7 +261,8 @@ def session_upload_files(
             )
             upload_job_runner.enqueue(row.id, context)
         except ValueError as e:
-            raise HTTPException(status_code=503, detail=str(e)) from e
+            logger.warning("upload rejected: %s", e)
+            raise HTTPException(status_code=503, detail="Upload service unavailable") from e
         results.append(
             SessionUploadItem(
                 id=str(row.id),
@@ -261,7 +284,7 @@ def session_upload_files(
 @router.get("/{session_id}/uploads", response_model=list[SessionUploadItem])
 def list_uploads(
     session_id: uuid.UUID,
-    auth_user: AuthUser = Depends(require_clerk_user),
+    auth_user: AuthUser = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     sess = db.get(ChatSession, session_id)
@@ -295,7 +318,7 @@ def list_uploads(
 def get_upload_file(
     session_id: uuid.UUID,
     upload_id: uuid.UUID,
-    auth_user: AuthUser = Depends(require_clerk_user),
+    auth_user: AuthUser = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     sess = db.get(ChatSession, session_id)
@@ -319,7 +342,7 @@ def get_upload_file(
 def session_chat(
     session_id: uuid.UUID,
     body: SessionChatRequest,
-    auth_user: AuthUser = Depends(require_clerk_user),
+    auth_user: AuthUser = Depends(rate_limited("chat", 20)),
     db: Session = Depends(get_db),
 ):
     upload_uuid_list: list[uuid.UUID] | None = None
@@ -329,9 +352,7 @@ def session_chat(
             try:
                 upload_uuid_list.append(uuid.UUID(str(s)))
             except ValueError as e:
-                raise HTTPException(
-                    status_code=400, detail=f"Invalid upload_id: {s}"
-                ) from e
+                raise HTTPException(status_code=400, detail="Invalid upload_id") from e
     try:
         out = run_chat_turn(
             db,
@@ -342,7 +363,11 @@ def session_chat(
             auth_user=auth_user,
         )
     except ValueError as e:
-        raise HTTPException(status_code=503, detail=str(e)) from e
+        # Config/provider failures: log details, never echo them to the client.
+        logger.warning("chat turn failed: %s", e)
+        raise HTTPException(
+            status_code=503, detail="The assistant is temporarily unavailable. Please try again."
+        ) from e
     return SessionChatResponse(
         answer=out["answer"],
         sources=[SourceItem(**s) for s in out["sources"]],
@@ -354,4 +379,91 @@ def session_chat(
         steps=[AgentStepItem(**step) for step in out.get("steps", [])],
         user_message=MessageItem(**out["user_message"]),
         assistant_message=MessageItem(**out["assistant_message"]),
+    )
+
+
+def _parse_upload_ids(raw: list[str] | None) -> list[uuid.UUID] | None:
+    if not raw:
+        return None
+    out: list[uuid.UUID] = []
+    for s in raw:
+        try:
+            out.append(uuid.UUID(str(s)))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="Invalid upload_id") from e
+    return out
+
+
+@router.post("/{session_id}/chat/stream")
+async def session_chat_stream(
+    session_id: uuid.UUID,
+    body: SessionChatRequest,
+    auth_user: AuthUser = Depends(rate_limited("chat", 20)),
+):
+    """Server-Sent Events version of POST /sessions/{id}/chat/.
+
+    Events: step, sources, token, replace (rare), done | error. Everything that
+    can fail with a proper HTTP status (auth, ownership, bad ids) is checked
+    BEFORE the stream starts.
+    """
+    if not settings.database_url:
+        raise HTTPException(status_code=503, detail="Database not configured")
+    content = body.content.strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="Message content is empty")
+    upload_ids = _parse_upload_ids(body.upload_ids)
+
+    def _open_checked_session() -> Session:
+        # Own session (not the get_db dependency): it must outlive this function.
+        s: Session = get_session_factory()()
+        try:
+            sess = s.get(ChatSession, session_id)
+            if sess is None:
+                raise HTTPException(status_code=404, detail="Session not found")
+            verify_session_user(sess, auth_user)
+            chat_repo.load_uploads(s, session_id, upload_ids)
+            s.rollback()  # end the read transaction; the stream opens its own
+            return s
+        except BaseException:
+            s.close()
+            raise
+
+    # Blocking DB round trips must not run on the event loop.
+    db: Session = await anyio.to_thread.run_sync(_open_checked_session)
+
+    def events():
+        inner = ChatOrchestrator().stream_turn(
+            db, session_id, content, body.language, upload_ids=upload_ids, auth_user=auth_user
+        )
+        try:
+            yield ": stream-open\n\n"  # flush headers through proxies immediately
+            for event, data in inner:
+                yield to_sse(event, data)
+        except Exception:  # noqa: BLE001
+            logger.exception("chat stream crashed")
+            yield to_sse("error", {"message": GENERIC_ERROR})
+        finally:
+            inner.close()  # saves partial text if the client left early
+            db.close()
+
+    async def body_iter() -> AsyncIterator[str]:
+        gen = events()
+        try:
+            async for chunk in iterate_in_threadpool(gen):
+                yield chunk
+        finally:
+            # Runs even when the client disconnects (task cancelled): shield it so
+            # the partial answer is still saved.
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(gen.close)
+                await anyio.to_thread.run_sync(db.close)  # idempotent; covers a never-started generator
+
+    return StreamingResponse(
+        body_iter(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
     )

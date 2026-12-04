@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -8,10 +9,14 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_session_factory
 from app.models.session_upload import SessionUpload
-from app.services.observability import safe_error, traced_stage
+from app.services.observability import traced_stage
+from app.services.prescription_upload_service import claim_upload
 from app.services.upload_indexing import UploadIndexingService
 from app.services.upload_processing import UploadProcessingService
 from app.services.upload_verification import UploadVerificationService
+
+
+logger = logging.getLogger(__name__)
 
 
 class UploadJobRunner:
@@ -28,10 +33,9 @@ class UploadJobRunner:
             upload = db.get(SessionUpload, upload_id)
             if upload is None:
                 return
+            if not claim_upload(db, upload):
+                return  # already being processed (e.g. by a chat turn) or finished
             trace_id = upload.trace_id or uuid.uuid4().hex
-            upload.status = "processing"
-            upload.processing_error = None
-            db.commit()
 
             with traced_stage(trace_id, upload.session_id, "upload.process"):
                 parsed = UploadProcessingService().process(upload, user_context)
@@ -53,11 +57,13 @@ class UploadJobRunner:
             upload.processed_at = datetime.now(timezone.utc)
             db.commit()
         except Exception as exc:
+            logger.exception("background upload processing failed")
             try:
+                db.rollback()
                 upload = db.get(SessionUpload, upload_id)
                 if upload is not None:
                     upload.status = "failed"
-                    upload.processing_error = safe_error(exc)
+                    upload.processing_error = f"{exc.__class__.__name__}: processing failed"
                     upload.processed_at = datetime.now(timezone.utc)
                     db.commit()
             except Exception:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypedDict
 
@@ -87,6 +88,8 @@ class ChatGraphState(TypedDict, total=False):
     direct_summary_delta: str
     tool_steps: int
     steps: list[dict[str, str]]
+    # Streaming only: callback(event, data) fired as agent steps happen.
+    emit: Callable[[str, dict[str, Any]], None]
 
 
 class ChatAgentGraph:
@@ -159,7 +162,74 @@ class ChatAgentGraph:
         return self._save_assistant_message(state)
 
     def _append_step(self, state: ChatGraphState, key: str, label: str) -> None:
-        state.setdefault("steps", []).append(agent_step(key, label))
+        step = agent_step(key, label)
+        state.setdefault("steps", []).append(step)
+        emit = state.get("emit")
+        if emit is not None:
+            emit("step", {"key": key, "label": label})
+
+    # ---- streaming path ------------------------------------------------
+    # The LangGraph graph runs end to end, so it cannot hand tokens out mid-run.
+    # For streaming we drive the same stage methods ourselves, stop before the
+    # answer step, stream it, then run the same persistence step.
+
+    def iter_prepare(self, state: ChatGraphState) -> Iterator[str]:
+        """Run every stage up to (not including) answer generation.
+
+        Yields a stage name after each stage so the caller can flush events.
+        After the last stage either state["answer"] is set (refusal / language
+        preference: no LLM call needed) or state["context"] is ready to stream.
+        """
+        self._validate_session(state)
+        yield "validate"
+        self._save_user_message(state)
+        # Release the DB connection while the (slow) retrieval and LLM calls run.
+        state["db"].commit()
+        yield "save_user"
+        route = self._route_after_user_message(state)
+        if route == "refuse":
+            self._refuse_off_topic(state)
+            yield "refuse"
+            return
+        if route == "direct":
+            self._direct_answer(state)
+            yield "direct"
+            return
+        self._plan_context(state)
+        yield "plan"
+        if self._route_after_plan(state) == "loop":
+            self._bounded_tool_loop(state)
+        else:
+            self._fast_tools(state)
+        yield "tools"
+
+    def begin_stream_answer(self, state: ChatGraphState) -> Iterator[str]:
+        supplement = "\n\n".join(state.get("supplement_parts", [])).strip() or None
+        state["supplement"] = supplement
+        self._append_step(state, "answer", "Preparing answer")
+        return self.answerer.stream(
+            state["trimmed_messages"],
+            state.get("session_summary"),
+            state["context"],
+            state.get("language"),
+            supplement,
+        )
+
+    def finish_stream(self, state: ChatGraphState) -> ChatGraphState:
+        return self._save_assistant_message(state)
+
+    def persist_partial(self, state: ChatGraphState, text: str) -> None:
+        """Best effort save of an interrupted answer (client left or provider error)."""
+        if "user_row" not in state or not text.strip():
+            return
+        db = state["db"]
+        try:
+            db.rollback()
+            self.repo.add_message(db, state["session_id"], "assistant", text, state.get("sources") or [])
+            self.repo.touch_session(db.merge(state["session"]))
+            db.commit()
+        except Exception:  # pragma: no cover - never mask the original problem
+            db.rollback()
 
     def _is_complex_turn(self, user_content: str, upload_ctx: UploadContext) -> bool:
         lowered = f" {user_content.lower()} "
@@ -300,6 +370,7 @@ class ChatAgentGraph:
                 self.retrieval.retrieve,
                 plan.query,
                 upload_ctx.secondary_query,
+                str(session_id),
             )
             verify_future = None
             if state.get("needs_verification"):
@@ -328,7 +399,9 @@ class ChatAgentGraph:
         plan = state["plan"]
 
         with traced_stage(trace_id, session_id, "chat.agent.retrieve"):
-            context, sources = self.retrieval.retrieve(plan.query, upload_ctx.secondary_query)
+            context, sources = self.retrieval.retrieve(
+                plan.query, upload_ctx.secondary_query, str(session_id)
+            )
             state["tool_steps"] += 1
 
         if state.get("needs_verification") and state["tool_steps"] < 3:

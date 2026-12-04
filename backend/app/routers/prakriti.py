@@ -7,14 +7,15 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from openai import OpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db.session import get_db
+from app.llm.client import complete_chat
 from app.models.prakriti import PrakritiResult
-from app.services.auth import AuthUser, require_clerk_user
+from app.services.auth import AuthUser, require_user
+from app.services.rate_limit import rate_limited
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/prakriti", tags=["prakriti"])
@@ -32,23 +33,23 @@ class QuizQuestion(BaseModel):
     options: list[QuizOption]
 
 class GenerateQuizRequest(BaseModel):
-    count: int = 12
-    focus: str = "general"
+    count: int = Field(default=12, ge=1, le=50)
+    focus: str = Field(default="general", max_length=160, pattern=r"^[A-Za-z][A-Za-z ,\-]*$")
 
 class GenerateQuizResponse(BaseModel):
     questions: list[QuizQuestion]
 
 class SaveResultRequest(BaseModel):
-    mode: str = "classic"
-    question_count: int
-    prakriti_name: str
-    primary_dosha: str
-    secondary_dosha: str
-    vata_pct: float
-    pitta_pct: float
-    kapha_pct: float
-    answers_json: dict[str, Any] | None = None
-    focus_area: str | None = None
+    mode: str = Field(default="classic", max_length=32)
+    question_count: int = Field(ge=0, le=100)
+    prakriti_name: str = Field(max_length=64)
+    primary_dosha: str = Field(max_length=16)
+    secondary_dosha: str = Field(max_length=16)
+    vata_pct: float = Field(ge=0, le=100)
+    pitta_pct: float = Field(ge=0, le=100)
+    kapha_pct: float = Field(ge=0, le=100)
+    answers_json: dict[str, Any] | None = Field(default=None, max_length=200)
+    focus_area: str | None = Field(default=None, max_length=64)
 
 class ResultResponse(BaseModel):
     id: str
@@ -84,7 +85,7 @@ Respond ONLY with valid JSON:
 @router.post("/generate-quiz", response_model=GenerateQuizResponse)
 def generate_quiz(
     body: GenerateQuizRequest,
-    _user: AuthUser = Depends(require_clerk_user),
+    _user: AuthUser = Depends(rate_limited("quiz", 6)),
 ):
     """Use OpenAI to generate dynamic Prakriti quiz questions."""
     api_key = settings.openai_api_key
@@ -94,15 +95,14 @@ def generate_quiz(
     count = min(max(body.count, 5), 20)
     focus = body.focus or "general"
 
+    focus_clause = f' focused on "{focus}" aspects' if focus != "general" else ""
     user_prompt = (
-        f"Generate {count} unique Ayurvedic Prakriti quiz questions"
-        f"{f' focused on \"{focus}\" aspects' if focus != 'general' else ''}. "
+        f"Generate {count} unique Ayurvedic Prakriti quiz questions{focus_clause}. "
         "Number them starting from 100. Make them specific and thoughtful."
     )
 
     try:
-        client = OpenAI(api_key=api_key)
-        resp = client.chat.completions.create(
+        content = complete_chat(
             model=settings.openai_chat_model or "gpt-4o-mini",
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -111,10 +111,9 @@ def generate_quiz(
             temperature=0.9,
             max_tokens=3000,
         )
-        content = resp.choices[0].message.content or ""
     except Exception as exc:
         logger.exception("OpenAI quiz generation failed")
-        raise HTTPException(status_code=502, detail=f"AI error: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Quiz generation failed") from exc
 
     # Parse JSON from response
     import json, re
@@ -132,7 +131,7 @@ def generate_quiz(
         )
     except Exception as exc:
         logger.exception("Quiz JSON parse error")
-        raise HTTPException(status_code=500, detail=f"Parse error: {exc}") from exc
+        raise HTTPException(status_code=500, detail="Failed to parse AI response") from exc
 
 
 # ── History CRUD ──────────────────────────────────────────────────
@@ -140,12 +139,12 @@ def generate_quiz(
 @router.post("/results", response_model=ResultResponse)
 def save_result(
     body: SaveResultRequest,
-    user: AuthUser = Depends(require_clerk_user),
+    user: AuthUser = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     """Save a completed Prakriti quiz result."""
     result = PrakritiResult(
-        clerk_user_id=user.clerk_user_id,
+        clerk_user_id=user.user_id,
         mode=body.mode,
         question_count=body.question_count,
         prakriti_name=body.prakriti_name,
@@ -165,13 +164,13 @@ def save_result(
 
 @router.get("/results", response_model=list[ResultResponse])
 def list_results(
-    user: AuthUser = Depends(require_clerk_user),
+    user: AuthUser = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     """List all Prakriti results for the authenticated user."""
     rows = (
         db.query(PrakritiResult)
-        .filter(PrakritiResult.clerk_user_id == user.clerk_user_id)
+        .filter(PrakritiResult.clerk_user_id == user.user_id)
         .order_by(PrakritiResult.created_at.desc())
         .limit(20)
         .all()
@@ -182,7 +181,7 @@ def list_results(
 @router.get("/results/{result_id}", response_model=ResultResponse)
 def get_result(
     result_id: str,
-    user: AuthUser = Depends(require_clerk_user),
+    user: AuthUser = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     """Get a single Prakriti result by ID."""
@@ -194,7 +193,7 @@ def get_result(
     result = db.query(PrakritiResult).filter(PrakritiResult.id == uid).first()
     if not result:
         raise HTTPException(status_code=404, detail="Result not found")
-    if result.clerk_user_id != user.clerk_user_id:
+    if result.clerk_user_id != user.user_id:
         raise HTTPException(status_code=403, detail="Not your result")
     return _to_response(result)
 
@@ -202,7 +201,7 @@ def get_result(
 @router.delete("/results/{result_id}")
 def delete_result(
     result_id: str,
-    user: AuthUser = Depends(require_clerk_user),
+    user: AuthUser = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     """Delete a Prakriti result."""
@@ -214,7 +213,7 @@ def delete_result(
     result = db.query(PrakritiResult).filter(PrakritiResult.id == uid).first()
     if not result:
         raise HTTPException(status_code=404, detail="Result not found")
-    if result.clerk_user_id != user.clerk_user_id:
+    if result.clerk_user_id != user.user_id:
         raise HTTPException(status_code=403, detail="Not your result")
     db.delete(result)
     db.commit()

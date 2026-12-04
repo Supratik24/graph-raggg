@@ -149,7 +149,11 @@ class TestSeparateAgents(unittest.TestCase):
             def create(self, **_: object) -> object:
                 from openai import APIConnectionError
 
-                raise APIConnectionError(request=None)
+                import httpx
+
+                raise APIConnectionError(
+                    request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+                )
 
         class BrokenChat:
             completions = BrokenCompletions()

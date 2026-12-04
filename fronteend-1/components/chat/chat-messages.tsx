@@ -12,6 +12,8 @@ export interface ChatMessage {
   content: string;
   timestamp: Date;
   sources?: SourceItem[] | null;
+  /** True while tokens are still arriving for this assistant message. */
+  streaming?: boolean;
 }
 
 interface ChatMessagesProps {
@@ -62,7 +64,7 @@ function TypingIndicator({ agentSteps }: { agentSteps: AgentStep[] }) {
       <div className="bg-chat-ai-bg rounded-2xl rounded-tl-sm px-4 py-3 min-w-[180px]">
         <div className="flex items-center gap-2 text-sm text-foreground/90">
           <span className="w-2 h-2 rounded-full bg-ayur-gold animate-pulse" />
-          Vaidya is thinking
+          {agentSteps.length ? agentSteps[agentSteps.length - 1].label : "Vaidya is thinking"}
         </div>
       </div>
     </div>
@@ -437,7 +439,9 @@ export function ChatMessages({
             onCancel={onDoshaCancel}
           />
         )}
-        {isTyping && <TypingIndicator agentSteps={agentSteps} />}
+        {isTyping && !messages.some((m) => m.streaming && m.content) && (
+          <TypingIndicator agentSteps={agentSteps} />
+        )}
         <div ref={bottomRef} />
       </div>
     </div>

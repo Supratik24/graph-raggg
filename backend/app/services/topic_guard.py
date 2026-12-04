@@ -155,8 +155,20 @@ def _words(text: str) -> set[str]:
     return set(re.findall(r"[a-zA-Z]+", text))
 
 
+def _term_in_text(term: str, text: str) -> bool:
+    # Short single words need word boundaries ("root" must not match "groot").
+    if " " in term or len(term) >= 7 or not term.isascii():
+        return term in text
+    return re.search(rf"(?<![a-z]){re.escape(term)}(?:s|es)?(?![a-z])", text) is not None
+
+
+def _mostly_non_latin(text: str) -> bool:
+    letters = [c for c in text if c.isalpha()]
+    return len(letters) >= 3 and not any(c.isascii() for c in letters)
+
+
 def _has_direct_domain_signal(text: str) -> bool:
-    if any(term in text for term in AYURVEDA_TERMS):
+    if any(_term_in_text(term, text) for term in AYURVEDA_TERMS):
         return True
     tokens = re.findall(r"[a-zA-Z]{4,}", text)
     canonical_herbs = {term for term in AYURVEDA_TERMS if term.isalpha() and len(term) >= 5}
@@ -194,6 +206,11 @@ def classify_ayurveda_topic(
     if text in SMALL_TALK:
         return "allowed"
     if any(term in text for term in LANGUAGE_REQUEST_TERMS):
+        return "contextual"
+    if _mostly_non_latin(text):
+        # Hindi/Kannada/etc. in native script: the keyword lists are Latin-only, so
+        # blocking here would reject every native-script question. The answer prompt
+        # still restricts replies to retrieved Ayurveda context.
         return "contextual"
     if _has_direct_domain_signal(text):
         return "allowed"

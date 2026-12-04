@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import httpx
-from fastapi import APIRouter, HTTPException
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.llm.tasks import run_unsplash_intent_agent
+from app.services.auth import AuthUser
+from app.services.rate_limit import rate_limited
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/unsplash", tags=["unsplash"])
 
@@ -54,7 +60,10 @@ class UnsplashPhoto(BaseModel):
 
 
 @router.post("/intent", response_model=UnsplashIntentResponse)
-def unsplash_intent(body: UnsplashIntentRequest):
+def unsplash_intent(
+    body: UnsplashIntentRequest,
+    _user: AuthUser = Depends(rate_limited("unsplash_intent", 30)),
+):
     raw = (body.text or "").strip()[:4000]
     if not raw:
         return UnsplashIntentResponse(show_images=False, keyword="")
@@ -70,7 +79,8 @@ def unsplash_intent(body: UnsplashIntentRequest):
     try:
         out = run_unsplash_intent_agent(raw)
     except ValueError as e:
-        raise HTTPException(status_code=503, detail=str(e)) from e
+        logger.warning("unsplash intent failed: %s", e)
+        raise HTTPException(status_code=503, detail="Image intent unavailable") from e
     return UnsplashIntentResponse(
         show_images=bool(out.get("show_images")),
         keyword=str(out.get("keyword") or ""),
@@ -78,7 +88,10 @@ def unsplash_intent(body: UnsplashIntentRequest):
 
 
 @router.post("/search", response_model=list[UnsplashPhoto])
-def unsplash_search(body: UnsplashSearchRequest):
+def unsplash_search(
+    body: UnsplashSearchRequest,
+    _user: AuthUser = Depends(rate_limited("unsplash_search", 30)),
+):
     keyword = " ".join((body.keyword or "").strip().split()[:4])
     if not keyword:
         return []

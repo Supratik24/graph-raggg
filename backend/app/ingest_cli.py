@@ -1,27 +1,34 @@
-"""Run from backend directory: python -m app.ingest_cli [--clear]"""
+"""Run from backend directory: python -m app.ingest_cli [--clear] [--no-extract] [--max-units N]"""
 
 from __future__ import annotations
 
 import argparse
 import logging
 
-from app.ingest.pipeline import run_ingest
+from app.graph.build import build_knowledge_base
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Ingest data into ChromaDB")
-    p.add_argument("--clear", action="store_true", help="Clear collection before ingest")
+    p = argparse.ArgumentParser(description="Build the GraphRAG index (graph + vectors)")
+    p.add_argument("--clear", action="store_true", help="Rebuild the index from scratch")
     p.add_argument(
-        "--url-limit",
+        "--no-extract",
+        action="store_true",
+        help="Skip LLM entity extraction (herb graph + passages only; no extraction cost)",
+    )
+    p.add_argument(
+        "--max-units",
         type=int,
         default=None,
-        help="Max number of URLs to fetch from Linkss.txt (default: all)",
+        help="Limit prose units processed (useful for a cheap trial run)",
     )
     args = p.parse_args()
-    out = run_ingest(clear=args.clear, url_limit=args.url_limit)
+    out = build_knowledge_base(
+        clear=args.clear, extract=not args.no_extract, max_units=args.max_units
+    )
     logger.info("Ingest complete: %s", out)
 
 

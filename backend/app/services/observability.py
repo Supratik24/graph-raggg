@@ -45,6 +45,3 @@ def traced_stage(trace_id: str, session_id: object, stage: str) -> Iterator[None
             },
         )
 
-
-def safe_error(exc: Exception) -> str:
-    return f"{exc.__class__.__name__}: {str(exc)[:300]}"

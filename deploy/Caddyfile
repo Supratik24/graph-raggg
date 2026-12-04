@@ -1,0 +1,65 @@
+# Caddy terminates TLS (automatic Let's Encrypt certificates) and is the ONLY
+# service published to the internet. Domains/e-mail come from the compose env
+# (APP_DOMAIN=vaidya.supratik24.tech, API_DOMAIN=vaidya-api.supratik24.tech).
+
+{
+	email {$ACME_EMAIL}
+}
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+# Web app (Next.js)
+{$APP_DOMAIN} {
+	import security_headers
+	encode zstd gzip
+	reverse_proxy frontend:3000
+}
+
+# API (FastAPI)
+{$API_DOMAIN} {
+	import security_headers
+
+	# Compress JSON only. Streamed responses (SSE chat tokens, TTS audio) must
+	# never go through a compressor that could hold bytes back.
+	encode zstd gzip {
+		match {
+			header Content-Type application/json*
+		}
+	}
+
+	# Admin / docs surfaces are never public. Ingest is run from the CLI.
+	@blocked path /ingest /ingest/* /docs /docs/* /redoc /redoc/* /openapi.json
+	handle @blocked {
+		respond 404
+	}
+
+	handle {
+		# 20 MB per file (backend MAX_UPLOAD_MB) + multipart overhead margin.
+		request_body {
+			max_size 25MB
+		}
+		reverse_proxy backend:8000 {
+			# -1 = flush every write immediately. Required for the chat SSE stream
+			# (/sessions/{id}/chat/stream) and streamed TTS audio (/voice/speak);
+			# without it tokens/audio arrive in delayed batches.
+			flush_interval -1
+
+			health_uri /health
+			health_interval 30s
+
+			transport http {
+				dial_timeout 5s
+				# Time allowed for the backend to start answering. Chat answers can
+				# retrieve + reason before the first byte, so keep this generous.
+				response_header_timeout 180s
+			}
+		}
+	}
+}

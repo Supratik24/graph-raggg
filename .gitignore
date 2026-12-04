@@ -8,3 +8,13 @@ vector_store/
 node_modules/
 dist/
 *.log
+
+# user uploads (private prescriptions/images) and local data
+backend/uploads/
+uploads/
+/Sri_Dhanvantari_Ayurvedic_Prescription.pdf
+backups/
+
+# real secret payloads for deploy/aws-setup.sh (never commit)
+deploy/secrets.json
+deploy/*.local.json

@@ -66,7 +66,7 @@ class TestPlantUploadRouting(unittest.TestCase):
                                     uuid.uuid4(),
                                     "saffron2.jpg",
                                     "image/jpeg",
-                                    b"fake-image",
+                                    b"\xff\xd8\xff\xe0fake-image",
                                     user_context="yeh konsi plant hain",
                                 )
 
@@ -105,7 +105,7 @@ class TestPlantUploadRouting(unittest.TestCase):
                                     uuid.uuid4(),
                                     "rx.jpg",
                                     "image/jpeg",
-                                    b"fake-image",
+                                    b"\xff\xd8\xff\xe0fake-image",
                                     user_context="Can I take this 81 mg tablet?",
                                 )
 

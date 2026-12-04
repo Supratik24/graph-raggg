@@ -74,11 +74,11 @@ export class ApiError extends Error {
   }
 }
 
-function apiUrl(path: string) {
+export function apiUrl(path: string) {
   return `${API_BASE}${path}`
 }
 
-async function parseResponse(response: Response) {
+export async function parseResponse(response: Response) {
   const text = await response.text()
   let data: unknown = {}
   try {
@@ -99,7 +99,7 @@ async function parseResponse(response: Response) {
   return data
 }
 
-function authHeaders(token: string) {
+export function authHeaders(token: string) {
   return {
     Authorization: `Bearer ${token}`,
   }

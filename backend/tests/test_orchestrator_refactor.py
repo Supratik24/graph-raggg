@@ -10,9 +10,6 @@ from sqlalchemy.dialects import postgresql
 
 from app.services.auth import (
     AuthUser,
-    hash_owner_token,
-    new_owner_token,
-    verify_owner_token,
     verify_session_user,
 )
 from app.services.answer_service import ensure_citation
@@ -28,36 +25,21 @@ from app.services.upload_processing import UploadProcessingService
 
 
 class TestOwnershipHelpers(unittest.TestCase):
-    def test_owner_token_accepts_matching_token(self) -> None:
-        token = new_owner_token()
-        session = SimpleNamespace(owner_token_hash=hash_owner_token(token))
-        verify_owner_token(session, token)
-
-    def test_owner_token_rejects_missing_token(self) -> None:
-        session = SimpleNamespace(owner_token_hash=hash_owner_token("secret"))
-        with self.assertRaises(HTTPException) as ctx:
-            verify_owner_token(session, None)
-        self.assertEqual(ctx.exception.status_code, 403)
-
-    def test_legacy_session_without_token_allows_access(self) -> None:
-        session = SimpleNamespace(owner_token_hash=None)
-        verify_owner_token(session, None)
-
-    def test_clerk_session_user_accepts_owner(self) -> None:
+    def test_session_user_accepts_owner(self) -> None:
         session = SimpleNamespace(clerk_user_id="user_123")
-        user = AuthUser(clerk_user_id="user_123", claims={"sub": "user_123"})
+        user = AuthUser(user_id="user_123", claims={"sub": "user_123"})
         verify_session_user(session, user)
 
-    def test_clerk_session_user_rejects_other_user(self) -> None:
+    def test_session_user_rejects_other_user(self) -> None:
         session = SimpleNamespace(clerk_user_id="user_123")
-        user = AuthUser(clerk_user_id="user_456", claims={"sub": "user_456"})
+        user = AuthUser(user_id="user_456", claims={"sub": "user_456"})
         with self.assertRaises(HTTPException) as ctx:
             verify_session_user(session, user)
         self.assertEqual(ctx.exception.status_code, 403)
 
-    def test_clerk_session_user_rejects_legacy_unowned_session(self) -> None:
+    def test_session_user_rejects_legacy_unowned_session(self) -> None:
         session = SimpleNamespace(clerk_user_id=None)
-        user = AuthUser(clerk_user_id="user_123", claims={"sub": "user_123"})
+        user = AuthUser(user_id="user_123", claims={"sub": "user_123"})
         with self.assertRaises(HTTPException) as ctx:
             verify_session_user(session, user)
         self.assertEqual(ctx.exception.status_code, 403)

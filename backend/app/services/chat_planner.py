@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.config import settings
 from app.llm.tasks import run_session_query_agent
 from app.services.chat_models import RetrievalPlan
 

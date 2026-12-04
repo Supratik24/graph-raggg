@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 from app.llm.agents import (
@@ -31,8 +32,14 @@ def run_rag_answer_agent(
     return rag_answer.run(messages, session_summary, context_block, language, supplement_block)
 
 
-def is_prescription_related_message(text: str) -> bool:
-    return prescription_intent.run(text)
+def stream_rag_answer_agent(
+    messages: list[dict[str, Any]],
+    session_summary: str | None,
+    context_block: str,
+    language: str | None,
+    supplement_block: str | None = None,
+) -> Iterator[str]:
+    return rag_answer.stream(messages, session_summary, context_block, language, supplement_block)
 
 
 def is_prescription_keyword_match(text: str) -> bool:

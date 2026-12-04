@@ -1,9 +1,26 @@
+"""Amazon Cognito authentication.
+
+Clients sign in against a Cognito user pool and send the resulting **ID token**
+as ``Authorization: Bearer <token>``. The backend also accepts a Cognito
+*access* token (``COGNITO_ALLOWED_TOKEN_USE``), so either works; the bundled
+frontend sends the ID token.
+
+Verification (all must pass, otherwise 401):
+  * RS256 signature against the pool's JWKS (key looked up by ``kid``)
+  * ``iss`` == https://cognito-idp.<region>.amazonaws.com/<pool_id>
+  * ``exp``/``iat``/``sub`` present and ``exp`` not passed (small leeway)
+  * ``token_use`` is one of the allowed kinds
+  * ID token: ``aud`` == app client id.  Access token: ``client_id`` == app client id.
+
+NOTE: the database columns that store the owner id are still named
+``clerk_user_id`` for historical reasons. They now hold the Cognito ``sub``.
+Renaming them would need a migration, so the name is kept on purpose.
+"""
+
 from __future__ import annotations
 
-import hashlib
 import logging
-import secrets
-import time
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,35 +33,19 @@ from app.models.chat import ChatSession
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_REGION = "ap-southeast-2"
+
 
 @dataclass(frozen=True)
 class AuthUser:
-    clerk_user_id: str
+    """The signed-in user: the Cognito ``sub`` claim plus the verified claims."""
+
+    user_id: str
     claims: dict[str, Any]
 
 
 _jwks_client: PyJWKClient | None = None
-_jwks_client_key: tuple[str, str] | None = None
-
-
-def new_owner_token() -> str:
-    return secrets.token_urlsafe(32)
-
-
-def hash_owner_token(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-
-def verify_owner_token(session: ChatSession, token: str | None) -> None:
-    expected = session.owner_token_hash
-    if not expected:
-        return
-    if not token or hash_owner_token(token) != expected:
-        raise HTTPException(status_code=403, detail="Invalid session owner token")
-
-
-def owner_header(x_session_owner: str | None = Header(default=None)) -> str | None:
-    return x_session_owner
+_jwks_client_key: str | None = None
 
 
 def _bearer_token(authorization: str | None) -> str:
@@ -56,63 +57,94 @@ def _bearer_token(authorization: str | None) -> str:
     return token.strip()
 
 
+def _region() -> str:
+    return (
+        settings.cognito_region
+        or os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or _DEFAULT_REGION
+    )
+
+
+def _require_configured() -> None:
+    if not settings.cognito_user_pool_id or not settings.cognito_app_client_id:
+        raise HTTPException(status_code=503, detail="Authentication is not configured")
+
+
+def _issuer() -> str:
+    return f"https://cognito-idp.{_region()}.amazonaws.com/{settings.cognito_user_pool_id}"
+
+
 def _jwks_url() -> str:
-    if settings.clerk_jwks_url:
-        return settings.clerk_jwks_url
-    if settings.clerk_issuer:
-        return settings.clerk_issuer.rstrip("/") + "/.well-known/jwks.json"
-    raise HTTPException(status_code=503, detail="Clerk auth is not configured")
+    return settings.cognito_jwks_url or _issuer() + "/.well-known/jwks.json"
 
 
 def _get_jwks_client() -> PyJWKClient:
     global _jwks_client, _jwks_client_key
-    key = (_jwks_url(), settings.clerk_issuer)
-    if _jwks_client is None or _jwks_client_key != key:
-        _jwks_client = PyJWKClient(key[0], cache_keys=True, lifespan=300)
-        _jwks_client_key = key
+    url = _jwks_url()
+    if _jwks_client is None or _jwks_client_key != url:
+        _jwks_client = PyJWKClient(url, cache_keys=True, lifespan=3600, timeout=10)
+        _jwks_client_key = url
     return _jwks_client
 
 
-def verify_clerk_token(token: str) -> AuthUser:
+def _allowed_token_use() -> set[str]:
+    return {p.strip().lower() for p in settings.cognito_allowed_token_use.split(",") if p.strip()}
+
+
+def _check_claims(claims: dict[str, Any]) -> str:
+    """Cognito-specific claim checks that PyJWT does not know about. Returns ``sub``."""
+    sub = str(claims.get("sub") or "").strip()
+    if not sub:
+        raise HTTPException(status_code=401, detail="Token is missing subject")
+    use = str(claims.get("token_use") or "").lower()
+    if use not in _allowed_token_use():
+        raise HTTPException(status_code=401, detail="Invalid or expired sign-in session")
+    client_id = settings.cognito_app_client_id
+    if use == "id":
+        aud = claims.get("aud")
+        auds = aud if isinstance(aud, list) else [aud]
+        if client_id not in auds:
+            raise HTTPException(status_code=401, detail="Invalid or expired sign-in session")
+    elif claims.get("client_id") != client_id:
+        # Access tokens carry the app client in `client_id`, not `aud`.
+        raise HTTPException(status_code=401, detail="Invalid or expired sign-in session")
+    return sub
+
+
+def verify_cognito_token(token: str) -> AuthUser:
+    _require_configured()
     try:
         signing_key = _get_jwks_client().get_signing_key_from_jwt(token)
-        options = {"require": ["exp", "iat", "sub"]}
-        kwargs: dict[str, Any] = {
-            "key": signing_key.key,
-            "algorithms": ["RS256"],
-            "options": options,
-            "leeway": max(0, settings.clerk_jwt_leeway_seconds),
-        }
-        if settings.clerk_issuer:
-            kwargs["issuer"] = settings.clerk_issuer.rstrip("/")
-        if settings.clerk_audience:
-            kwargs["audience"] = settings.clerk_audience
-        else:
-            kwargs["options"] = {**options, "verify_aud": False}
-        claims = jwt.decode(token, **kwargs)
-        sub = str(claims.get("sub") or "").strip()
-        if not sub:
-            raise HTTPException(status_code=401, detail="Token is missing subject")
-        return AuthUser(clerk_user_id=sub, claims=claims)
+        claims = jwt.decode(
+            token,
+            key=signing_key.key,
+            algorithms=["RS256"],
+            issuer=_issuer(),
+            leeway=max(0, settings.cognito_jwt_leeway_seconds),
+            options={"require": ["exp", "iat", "sub", "iss"], "verify_aud": False},
+        )
+        return AuthUser(user_id=_check_claims(claims), claims=claims)
     except HTTPException:
         raise
     except Exception as exc:
-        logger.info("Clerk token verification failed: %s", exc.__class__.__name__)
+        logger.info("Cognito token verification failed: %s", exc.__class__.__name__)
         raise HTTPException(
             status_code=401,
             detail="Invalid or expired sign-in session",
         ) from exc
 
 
-def require_clerk_user(
+def require_user(
     authorization: str | None = Header(default=None),
 ) -> AuthUser:
-    return verify_clerk_token(_bearer_token(authorization))
+    """FastAPI dependency: the authenticated Cognito user, or 401."""
+    return verify_cognito_token(_bearer_token(authorization))
 
 
 def verify_session_user(session: ChatSession, user: AuthUser) -> None:
-    owner = session.clerk_user_id
+    owner = session.clerk_user_id  # column name is historical; holds the Cognito sub
     if not owner:
-        raise HTTPException(status_code=403, detail="Session is not linked to a Clerk user")
-    if owner != user.clerk_user_id:
+        raise HTTPException(status_code=403, detail="Session is not linked to a user")
+    if owner != user.user_id:
         raise HTTPException(status_code=403, detail="Session does not belong to this user")

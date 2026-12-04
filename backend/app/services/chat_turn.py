@@ -30,7 +30,6 @@ def run_chat_turn(
     user_content: str,
     language: str | None,
     upload_ids: list[uuid.UUID] | None = None,
-    owner_token: str | None = None,
     auth_user: AuthUser | None = None,
 ) -> dict[str, Any]:
     return ChatOrchestrator().run_turn(

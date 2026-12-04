@@ -41,7 +41,7 @@ def _get_client():
 
 def embedding_cache_key(text: str) -> str:
     h = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return f"emb:{h}"
+    return f"emb:{settings.embedding_model}:{h}"
 
 
 def get_cached_embedding(text: str) -> list[float] | None:

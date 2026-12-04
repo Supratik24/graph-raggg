@@ -1,0 +1,152 @@
+# Production stack for ONE small EC2 box (~10 concurrent users, no microservices).
+#
+#   cp deploy/.env.prod.example .env      # then fill in real values (never commit)
+#   docker compose -f docker-compose.prod.yml build
+#   docker compose -f docker-compose.prod.yml --profile ingest run --rm ingest   # once
+#   docker compose -f docker-compose.prod.yml up -d
+#
+# Only Caddy publishes ports (80/443). Postgres, Redis and the API live on
+# private Docker networks. Secrets come from .env on the server.
+
+name: vaidya
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  caddy:
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?set APP_DOMAIN in .env}
+      API_DOMAIN: ${API_DOMAIN:?set API_DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    networks: [edge]
+    mem_limit: 128m
+    logging: *logging
+
+  frontend:
+    build:
+      context: ./fronteend-1
+      args:
+        NEXT_PUBLIC_API_BASE_URL: https://${API_DOMAIN:?set API_DOMAIN in .env}
+        NEXT_PUBLIC_COGNITO_REGION: ${COGNITO_REGION:-ap-southeast-2}
+        NEXT_PUBLIC_COGNITO_USER_POOL_ID: ${COGNITO_USER_POOL_ID:?set COGNITO_USER_POOL_ID in .env}
+        NEXT_PUBLIC_COGNITO_CLIENT_ID: ${COGNITO_APP_CLIENT_ID:?set COGNITO_APP_CLIENT_ID in .env}
+    image: vaidya-frontend:latest
+    restart: unless-stopped
+    # No secrets here: the Cognito app client is public (no client secret) and
+    # OPENAI_API_KEY is deliberately NOT passed to the frontend - all LLM calls
+    # go through the authenticated backend.
+    networks: [edge]
+    mem_limit: 512m
+    logging: *logging
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: vaidya-backend:latest
+    restart: unless-stopped
+    environment: &backend_env
+      # OPENAI_API_KEY, TAVILY_API_KEY, UNSPLASH_ACCESS_KEY and INGEST_TOKEN come
+      # from AWS Secrets Manager (read at start-up via the instance IAM role).
+      AWS_SECRET_NAME: ${AWS_SECRET_NAME:?set AWS_SECRET_NAME in .env}
+      AWS_REGION: ${AWS_REGION:-ap-southeast-2}
+      CORS_ORIGINS: https://${APP_DOMAIN:?set APP_DOMAIN in .env}
+      DATABASE_URL: postgresql+psycopg://rag:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/ragchat
+      REDIS_URL: redis://redis:6379/0
+      CHROMA_PATH: /vector_store
+      GRAPH_PATH: /vector_store/graph.json
+      DATA_DIR: /data
+      UPLOAD_DIR: /uploads
+      COGNITO_REGION: ${COGNITO_REGION:-ap-southeast-2}
+      COGNITO_USER_POOL_ID: ${COGNITO_USER_POOL_ID:?set COGNITO_USER_POOL_ID in .env}
+      COGNITO_APP_CLIENT_ID: ${COGNITO_APP_CLIENT_ID:?set COGNITO_APP_CLIENT_ID in .env}
+    volumes:
+      - vector_store:/vector_store
+      - uploads:/uploads
+      - ./data:/data:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [edge, internal]
+    mem_limit: 1536m
+    logging: *logging
+
+  postgres:
+    image: postgres:16.6-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ragchat
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag -d ragchat"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [internal]
+    mem_limit: 512m
+    logging: *logging
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    # Cache only (embedding vectors); safe to lose, so no persistence.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "96mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks: [internal]
+    mem_limit: 128m
+    logging: *logging
+
+  # One-shot: builds the vector index + knowledge graph from ./data using the
+  # OpenAI API. Not started by `up`. Stop the backend first when re-ingesting
+  # (Chroma must not be written by two processes).
+  ingest:
+    image: vaidya-backend:latest
+    profiles: ["ingest"]
+    command: ["python", "-m", "app.ingest_cli", "--clear"]
+    environment: *backend_env
+    volumes:
+      - vector_store:/vector_store
+      - ./data:/data:ro
+    networks: [edge, internal]
+    mem_limit: 1536m
+    logging: *logging
+
+networks:
+  edge: {}
+  internal:
+    internal: true
+
+volumes:
+  pgdata:
+  vector_store:
+  uploads:
+  caddy_data:
+  caddy_config:

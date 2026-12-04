@@ -5,7 +5,7 @@ const nextConfig = {
     root: import.meta.dirname,
   },
   typescript: {
-    ignoreBuildErrors: true,
+    ignoreBuildErrors: false,
   },
   images: {
     unoptimized: true,

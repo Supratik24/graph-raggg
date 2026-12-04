@@ -8,7 +8,7 @@ import {
   Cpu, Loader2, Zap,
 } from "lucide-react";
 import dynamic from "next/dynamic";
-import { useAuth } from "@clerk/nextjs";
+import { useAuth } from "@/lib/auth";
 import { PrakritiQuiz } from "@/components/prakriti/prakriti-quiz";
 import { PrakritiResults } from "@/components/prakriti/prakriti-results";
 import { PrakritiHistory } from "@/components/prakriti/prakriti-history";

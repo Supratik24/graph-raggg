@@ -1,5 +1,5 @@
 import React from "react"
-import { ClerkProvider } from "@clerk/nextjs"
+import { AuthProvider } from "@/lib/auth"
 import type { Metadata } from 'next'
 import { Instrument_Sans, Instrument_Serif, JetBrains_Mono } from 'next/font/google'
 import { Analytics } from '@vercel/analytics/next'
@@ -35,10 +35,10 @@ export default function RootLayout({
   return (
     <html lang="en" data-scroll-behavior="smooth">
       <body className={`${instrumentSans.variable} ${instrumentSerif.variable} ${jetbrainsMono.variable} font-sans antialiased`}>
-        <ClerkProvider>
+        <AuthProvider>
           {children}
           <Analytics />
-        </ClerkProvider>
+        </AuthProvider>
       </body>
     </html>
   )

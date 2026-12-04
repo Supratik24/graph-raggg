@@ -50,16 +50,17 @@ Return only JSON:
 """
 
 
+MAX_PDF_PAGES = 40
+
+
 def _extract_pdf_page_texts(data: bytes) -> list[str]:
     doc = pymupdf.open(stream=data, filetype="pdf")
     try:
-        return [page.get_text().strip() for page in doc]
+        return [
+            doc[i].get_text().strip() for i in range(min(len(doc), MAX_PDF_PAGES))
+        ]
     finally:
         doc.close()
-
-
-def _extract_pdf_text(data: bytes) -> str:
-    return "\n".join(_extract_pdf_page_texts(data)).strip()
 
 
 def _pdf_page_as_png_base64(data: bytes, page_index: int) -> str:

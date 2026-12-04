@@ -1,4 +1,5 @@
-# Local infrastructure only. Run the backend and fronteend-1 from the host.
+# LOCAL DEV infrastructure only (ports bound to localhost). For production use
+# docker-compose.prod.yml. Run the backend and fronteend-1 from the host.
 
 services:
   postgres:
@@ -9,7 +10,7 @@ services:
       POSTGRES_PASSWORD: rag
       POSTGRES_DB: ragchat
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - rag_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -22,7 +23,7 @@ services:
     image: redis:7-alpine
     container_name: rag-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     command: >
       redis-server
       --appendonly yes

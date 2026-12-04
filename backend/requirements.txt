@@ -1,12 +1,10 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
 chromadb>=0.5.0
-sentence-transformers>=3.0.0
 redis>=5.0.0
 openai>=1.55.0
 pymupdf>=1.24.0
 httpx>=0.27.0
-trafilatura>=1.12.0
 python-dotenv>=1.0.0
 python-multipart>=0.0.12
 pydantic-settings>=2.6.0
@@ -15,3 +13,13 @@ psycopg[binary]>=3.2.0
 tavily-python>=0.5.0
 PyJWT[crypto]>=2.8.0
 langgraph>=0.2.60
+networkx>=3.2
+
+# FastAPI 0.165 calls opentelemetry _logs.get_logger positionally; opentelemetry 1.46 made those
+# arguments keyword-only, which makes EVERY request fail with TypeError. Keep these pinned
+# together until FastAPI/OpenTelemetry agree again.
+opentelemetry-api==1.45.0
+opentelemetry-sdk==1.45.0
+opentelemetry-exporter-otlp-proto-grpc==1.45.0
+
+boto3>=1.34.0

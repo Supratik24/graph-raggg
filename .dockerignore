@@ -13,3 +13,11 @@
 *.log
 .cursor
 data/
+
+fronteend-1/
+deploy/
+backups/
+**/uploads
+backend/tests
+*.pdf
+docker-compose*.yml

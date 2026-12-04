@@ -21,6 +21,7 @@ def get_engine():
         _engine = create_engine(
             settings.database_url,
             pool_pre_ping=True,
+            pool_recycle=1800,
             echo=False,
         )
         _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
@@ -58,6 +59,8 @@ def init_db() -> None:
     engine = get_engine()
     Base.metadata.create_all(bind=engine)
     _ensure_added_columns(engine)
+    _ensure_indexes(engine)
+    reset_stuck_uploads()
 
 
 def _ensure_added_columns(engine) -> None:
@@ -71,7 +74,7 @@ def _ensure_added_columns(engine) -> None:
         return column in {c["name"] for c in inspector.get_columns(table)}
 
     type_map = {
-        "string": "TEXT" if dialect == "sqlite" else "VARCHAR(128)",
+        "string": "TEXT" if dialect == "sqlite" else "VARCHAR(256)",
         "text": "TEXT",
         "datetime": "TIMESTAMP" if dialect != "sqlite" else "DATETIME",
     }
@@ -92,3 +95,39 @@ def _ensure_added_columns(engine) -> None:
             conn.execute(
                 text("UPDATE session_uploads SET status = 'completed' WHERE status IS NULL")
             )
+
+
+def _ensure_indexes(engine) -> None:
+    """create_all() never adds indexes to tables that already exist."""
+    if engine.dialect.name != "postgresql":
+        return
+    stmts = (
+        "CREATE INDEX IF NOT EXISTS ix_chat_sessions_clerk_user_id ON chat_sessions (clerk_user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_chat_messages_session_created ON chat_messages (session_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_session_uploads_session_id ON session_uploads (session_id)",
+    )
+    with engine.begin() as conn:
+        for stmt in stmts:
+            conn.execute(text(stmt))
+
+
+def reset_stuck_uploads() -> int:
+    """Uploads left queued/processing by a crash or restart will never finish."""
+    from app.models.session_upload import SessionUpload
+
+    SessionLocal = get_session_factory()
+    db = SessionLocal()
+    try:
+        rows = db.query(SessionUpload).filter(
+            SessionUpload.status.in_(("queued", "processing"))
+        ).all()
+        for row in rows:
+            row.status = "failed"
+            row.processing_error = "Interrupted by a server restart. Please upload the file again."
+        db.commit()
+        return len(rows)
+    except Exception:
+        db.rollback()
+        return 0
+    finally:
+        db.close()

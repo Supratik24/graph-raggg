@@ -3,11 +3,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import dynamic from "next/dynamic";
-import { SignInButton, useAuth } from "@clerk/nextjs";
+import Link from "next/link";
+import { useAuth } from "@/lib/auth";
 import { ChatHeader } from "@/components/chat/chat-header";
 import { ChatSidebar } from "@/components/chat/chat-sidebar";
 import { ChatMessages, fromApiMessage, type ChatMessage, type DoshaQuizState } from "@/components/chat/chat-messages";
 import { ChatInput } from "@/components/chat/chat-input";
+import { streamChat, type ChatStreamDone } from "@/lib/chat-stream";
 import herbImages from "@/lib/herb-images.json";
 import { calculateResults, doshaProfiles, quizQuestions, type Dosha } from "@/lib/prakriti-data";
 import { generateQuiz, savePrakritiResult } from "@/lib/prakriti-api";
@@ -17,7 +19,6 @@ import {
   deleteJson,
   getJson,
   postJson,
-  postPublicJson,
   uploadFiles,
   type MessageItem,
   type AgentStep,
@@ -217,11 +218,12 @@ function SignedOutPanel() {
         <p className="text-sm text-muted-foreground mb-6">
           Your chats, uploads, and plant image analysis are stored under your account.
         </p>
-        <SignInButton mode="modal">
-          <button className="h-11 px-5 rounded-xl bg-ayur-gold text-background font-medium hover:bg-ayur-amber transition-colors">
-            Sign in
-          </button>
-        </SignInButton>
+        <Link
+          href="/login?next=/chat"
+          className="inline-flex items-center justify-center h-11 px-5 rounded-xl bg-ayur-gold text-background font-medium hover:bg-ayur-amber transition-colors"
+        >
+          Sign in
+        </Link>
       </div>
     </div>
   );
@@ -241,30 +243,24 @@ function ChatApp() {
   const [isTyping, setIsTyping] = useState(false);
   const [error, setError] = useState("");
   const [token, setToken] = useState("");
-  const [voiceReplies, setVoiceReplies] = useState(false);
+  // Text of the newest reply produced live in this session; ChatInput reads it aloud (server TTS) when enabled.
+  const [liveReplyText, setLiveReplyText] = useState<string | null>(null);
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
   const [photosByMessageId, setPhotosByMessageId] = useState<Record<string, UnsplashPhoto[]>>({});
   const [abortController, setAbortController] = useState<AbortController | null>(null);
   const [agentSteps, setAgentSteps] = useState<AgentStep[]>([]);
   const [doshaQuiz, setDoshaQuiz] = useState<DoshaQuizState | null>(null);
 
-  const speak = useCallback((text: string) => {
-    if (!voiceReplies || typeof window === "undefined" || !("speechSynthesis" in window)) return;
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text.replace(/\s+/g, " ").trim());
-    utterance.rate = 0.96;
-    utterance.pitch = 1;
-    window.speechSynthesis.speak(utterance);
-  }, [voiceReplies]);
+  const speak = useCallback((text: string) => setLiveReplyText(text), []);
 
   const loadToken = useCallback(async () => {
     if (!isLoaded || !isSignedIn) {
       throw new Error("Sign in again to load your chat history.");
     }
-    const clerkToken = await getToken({ skipCache: true });
-    if (!clerkToken) throw new Error("Could not get Clerk session token");
-    setToken(clerkToken);
-    return clerkToken;
+    const idToken = await getToken({ skipCache: true });
+    if (!idToken) throw new Error("Could not get your session token. Please sign in again.");
+    setToken(idToken);
+    return idToken;
   }, [getToken, isLoaded, isSignedIn]);
 
   const withFreshToken = useCallback(async <T,>(request: (authToken: string) => Promise<T>): Promise<T> => {
@@ -403,16 +399,20 @@ function ChatApp() {
         setPhotosByMessageId((prev) => ({ ...prev, [message.id]: localPhotos }));
         return;
       }
-      const intent = await postPublicJson<UnsplashIntent>("/unsplash/intent", { text: `${userText}\n\n${message.content}` });
+      const intent = await withFreshToken((authToken) =>
+        postJson<UnsplashIntent>("/unsplash/intent", { text: `${userText}\n\n${message.content}` }, authToken)
+      );
       if (!intent.show_images || !intent.keyword) return;
-      const photos = await postPublicJson<UnsplashPhoto[]>("/unsplash/search", { keyword: intent.keyword, per_page: 3 });
+      const photos = await withFreshToken((authToken) =>
+        postJson<UnsplashPhoto[]>("/unsplash/search", { keyword: intent.keyword, per_page: 3 }, authToken)
+      );
       if (photos.length) {
         setPhotosByMessageId((prev) => ({ ...prev, [message.id]: photos }));
       }
     } catch {
       // Unsplash is decorative; chat should stay quiet if it is unavailable.
     }
-  }, []);
+  }, [withFreshToken]);
 
   const handleStop = useCallback(() => {
     abortController?.abort();
@@ -598,37 +598,114 @@ function ChatApp() {
         const uploaded = await withFreshToken((freshToken) => uploadFiles(sessionId, files, content, freshToken));
         uploadIds = uploaded.map((item) => item.id);
       }
-      const response = await withFreshToken((freshToken) =>
-        postJson<ChatResponse>(
-          `/sessions/${sessionId}/chat/`,
-          { content, language: null, upload_ids: uploadIds },
-          freshToken,
-          controller.signal
-        )
-      );
-      if (response.user_message && response.assistant_message) {
-        const realUser = fromApiMessage(response.user_message as MessageItem);
-        const realAssistant = fromApiMessage(response.assistant_message as MessageItem);
+      const chatBody = { content, language: null, upload_ids: uploadIds };
+      const streamId = `stream-${Date.now()}`;
+      let streamed = "";
+      let streamSources: ChatMessage["sources"] = null;
+      let bubbleShown = false;
+      const showStream = (text: string) => {
+        streamed = text;
+        // Decide now: React runs the updater later, after this flag has flipped.
+        const create = !bubbleShown;
+        bubbleShown = true;
+        const sources = streamSources;
+        setMessages((prev) =>
+          create
+            ? [
+                ...prev,
+                { id: streamId, role: "assistant", content: text, timestamp: new Date(), sources, streaming: true },
+              ]
+            : prev.map((message) => (message.id === streamId ? { ...message, content: text, sources } : message))
+        );
+      };
+      const applyDone = (done: ChatStreamDone) => {
+        const realUser = fromApiMessage(done.user_message);
+        const realAssistant = fromApiMessage(done.assistant_message);
         setMessages((prev) => [
-          ...prev.filter((message) => message.id !== optimisticId),
+          ...prev.filter((message) => message.id !== optimisticId && message.id !== streamId),
           realUser,
           realAssistant,
         ]);
         speak(realAssistant.content);
-        if (response.steps?.length) setAgentSteps(response.steps);
+        if (done.steps?.length) setAgentSteps(done.steps);
         loadUnsplashForMessage(content, realAssistant);
-      } else {
-        await withFreshToken((freshToken) => loadMessages(sessionId, freshToken));
-        speak(response.answer);
+        if (done.session_title) {
+          setSessions((prev) => prev.map((session) =>
+            session.id === sessionId ? { ...session, title: done.session_title || session.title } : session
+          ));
+        }
+      };
+
+      let streamFailed: unknown = null;
+      setAgentSteps([]);
+      try {
+        await withFreshToken((freshToken) =>
+          streamChat(
+            `/sessions/${sessionId}/chat/stream`,
+            chatBody,
+            freshToken,
+            {
+              onStep: (step) =>
+                setAgentSteps((prev) => (prev.some((existing) => existing.key === step.key) ? prev : [...prev, step])),
+              onSources: (sources) => {
+                streamSources = sources;
+              },
+              onToken: (text) => showStream(streamed + text),
+              onReplace: (text) => showStream(text),
+              onDone: applyDone,
+            },
+            controller.signal
+          )
+        );
+      } catch (exc) {
+        if (exc instanceof DOMException && exc.name === "AbortError") {
+          // Stop pressed: keep what already arrived (the server saves it too).
+          setMessages((prev) => prev.map((message) => (message.id === streamId ? { ...message, streaming: false } : message)));
+          throw exc;
+        }
+        streamFailed = exc;
       }
-      if (response.session_title) {
-        setSessions((prev) => prev.map((session) =>
-          session.id === sessionId ? { ...session, title: response.session_title || session.title } : session
-        ));
+
+      if (streamFailed) {
+        if (bubbleShown) {
+          // Part of the answer is already on screen: keep it and report the failure.
+          setMessages((prev) => prev.map((message) => (message.id === streamId ? { ...message, streaming: false } : message)));
+          throw streamFailed;
+        }
+        // Nothing streamed (old server, proxy buffering, network): use the one-shot endpoint.
+        setAgentSteps(predictedSteps(content, Boolean(files?.length)));
+        const response = await withFreshToken((freshToken) =>
+          postJson<ChatResponse>(`/sessions/${sessionId}/chat/`, chatBody, freshToken, controller.signal)
+        );
+        if (response.user_message && response.assistant_message) {
+          const realUser = fromApiMessage(response.user_message as MessageItem);
+          const realAssistant = fromApiMessage(response.assistant_message as MessageItem);
+          setMessages((prev) => [
+            ...prev.filter((message) => message.id !== optimisticId),
+            realUser,
+            realAssistant,
+          ]);
+          speak(realAssistant.content);
+          if (response.steps?.length) setAgentSteps(response.steps);
+          loadUnsplashForMessage(content, realAssistant);
+        } else {
+          await withFreshToken((freshToken) => loadMessages(sessionId, freshToken));
+          speak(response.answer);
+        }
+        if (response.session_title) {
+          setSessions((prev) => prev.map((session) =>
+            session.id === sessionId ? { ...session, title: response.session_title || session.title } : session
+          ));
+        }
       }
       await withFreshToken((freshToken) => refreshSessions(freshToken));
     } catch (exc) {
-      setMessages((prev) => prev.filter((message) => message.id !== optimisticId));
+      const keepsPartial = (id: string) => id.startsWith("stream-");
+      setMessages((prev) =>
+        prev.some((message) => keepsPartial(message.id))
+          ? prev // a partial answer is on screen: keep the exchange together
+          : prev.filter((message) => message.id !== optimisticId)
+      );
       if (exc instanceof DOMException && exc.name === "AbortError") {
         setError("Response stopped.");
       } else {
@@ -658,8 +735,6 @@ function ChatApp() {
       <ChatHeader
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}
-        voiceReplies={voiceReplies}
-        onToggleVoiceReplies={() => setVoiceReplies((enabled) => !enabled)}
       />
       {error && (
         <div className="relative z-40 bg-destructive/15 border-b border-destructive/30 px-4 py-2 text-sm text-red-200">
@@ -691,7 +766,7 @@ function ChatApp() {
             onDoshaBack={handleDoshaBack}
             onDoshaCancel={handleDoshaCancel}
           />
-          <ChatInput onSend={handleSend} onStop={handleStop} disabled={!isLoaded || !isSignedIn} isThinking={isTyping} />
+          <ChatInput onSend={handleSend} onStop={handleStop} disabled={!isLoaded || !isSignedIn} isThinking={isTyping} lastAssistantText={liveReplyText} language={null} />
         </div>
       </div>
     </div>

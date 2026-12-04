@@ -39,10 +39,10 @@ The system extracts information and enriches responses using the RAG pipeline.
 
 ## 🔐 Authentication & Security
 
-Powered by Clerk:
+Powered by Amazon Cognito:
 
-* Secure authentication
-* JWT verification
+* Secure email + password authentication
+* JWT verification (RS256, checked against the user pool's JWKS)
 * User session ownership enforcement
 * Protected chat history
 * Multi-user isolation
@@ -89,7 +89,7 @@ Tavily Search provides:
 | ---------------- | ---------------------- |
 | Frontend         | Next.js                |
 | Backend          | FastAPI                |
-| Authentication   | Clerk                  |
+| Authentication   | Amazon Cognito         |
 | LLM              | OpenAI GPT Models      |
 | Embeddings       | text-embedding-3-small |
 | Speech-to-Text   | OpenAI Whisper         |
@@ -110,7 +110,7 @@ flowchart LR
     User[User]
 
     Frontend[Next.js Frontend]
-    Clerk[Clerk Auth]
+    Cognito[Amazon Cognito]
 
     Backend[FastAPI Backend]
 
@@ -128,7 +128,7 @@ flowchart LR
 
     User --> Frontend
 
-    Frontend --> Clerk
+    Frontend --> Cognito
     Frontend --> Backend
 
     Backend --> Vision
@@ -246,7 +246,7 @@ sequenceDiagram
 * Node.js 18+
 * Docker Desktop
 * OpenAI API Key
-* Clerk Account
+* AWS account (Amazon Cognito user pool; see `deploy/aws-setup.sh`)
 * Tavily API Key
 
 ---
@@ -277,7 +277,7 @@ copy .env.example .env
 
 .\.venv\Scripts\pip install -r requirements.txt
 
-.\.venv\Scripts\python -m app.ingest_cli --clear --url-limit 0
+.\.venv\Scripts\python -m app.ingest_cli --clear
 
 .\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 5500 --reload
 ```
@@ -311,7 +311,9 @@ Open the URL displayed by Next.js.
 ## Frontend
 
 ```env
-NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=
+NEXT_PUBLIC_COGNITO_REGION=ap-southeast-2
+NEXT_PUBLIC_COGNITO_USER_POOL_ID=
+NEXT_PUBLIC_COGNITO_CLIENT_ID=
 
 NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:5500
 ```
@@ -319,14 +321,18 @@ NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:5500
 ## Backend
 
 ```env
-CLERK_ISSUER=
-
-CLERK_AUDIENCE=
-
-CLERK_JWKS_URL=
+COGNITO_REGION=ap-southeast-2
+COGNITO_USER_POOL_ID=
+COGNITO_APP_CLIENT_ID=
 ```
 
-> `CLERK_JWKS_URL` can remain empty when `CLERK_ISSUER` is configured.
+> The frontend sends the Cognito **ID token** as `Authorization: Bearer <token>`.
+> The backend verifies its signature against the pool's JWKS (derived from the
+> region and pool id), plus issuer, expiry, `token_use` and the app client id.
+> Create the pool and app client with `deploy/aws-setup.sh`.
+>
+> In production the server API keys are read from AWS Secrets Manager
+> (`AWS_SECRET_NAME`); locally they stay in `backend/.env`.
 
 ---
 
@@ -404,6 +410,14 @@ This approach provides:
 
 ---
 
+# ☁️ Deployment (AWS)
+
+A single EC2 instance runs everything with Docker Compose (Caddy HTTPS, Next.js, FastAPI,
+Postgres, Redis). No microservices. See [`deploy/README.md`](deploy/README.md) for the runbook,
+`docker-compose.prod.yml` for the stack and `deploy/.env.prod.example` for the required settings.
+
+---
+
 # 🔍 Search & Verification
 
 Tavily is used for:
@@ -417,7 +431,7 @@ Tavily is used for:
 
 # 🛡️ Security Model
 
-Every request is validated using Clerk authentication.
+Every request is validated using Amazon Cognito authentication.
 
 Backend guarantees:
 

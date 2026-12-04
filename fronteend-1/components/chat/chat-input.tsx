@@ -1,7 +1,10 @@
 "use client";
 
 import { useState, useRef, useCallback, useEffect } from "react";
-import { Paperclip, Mic, MicOff, Send, X, FileText, ImageIcon, Square } from "lucide-react";
+import { Paperclip, Send, X, FileText, ImageIcon, Square } from "lucide-react";
+import { useAuth } from "@/lib/auth";
+import { ReadAloudToggle, VoiceButton } from "@/components/chat/voice-button";
+import { SpeechPlayer, getReadAloud, setReadAloud, voiceLanguage } from "@/lib/voice";
 
 interface FilePreview {
   file: File;
@@ -13,15 +16,23 @@ interface ChatInputProps {
   onStop?: () => void;
   disabled?: boolean;
   isThinking?: boolean;
+  /** Finished assistant reply; spoken aloud when read-aloud is on. */
+  lastAssistantText?: string | null;
+  /** Language hint for voice (e.g. "kn", "hi"); defaults to the browser language. */
+  language?: string | null;
 }
 
-export function ChatInput({ onSend, onStop, disabled, isThinking }: ChatInputProps) {
+export function ChatInput({ onSend, onStop, disabled, isThinking, lastAssistantText, language }: ChatInputProps) {
+  const { getToken } = useAuth();
   const [input, setInput] = useState("");
   const [files, setFiles] = useState<FilePreview[]>([]);
-  const [isRecording, setIsRecording] = useState(false);
+  const [readAloud, setReadAloudState] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const playerRef = useRef<SpeechPlayer | null>(null);
+  const spokenRef = useRef<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const recognitionRef = useRef<SpeechRecognition | null>(null);
 
   useEffect(() => {
     if (textareaRef.current) {
@@ -32,12 +43,55 @@ export function ChatInput({ onSend, onStop, disabled, isThinking }: ChatInputPro
 
   useEffect(() => {
     return () => {
-      recognitionRef.current?.stop();
       files.forEach((f) => {
         if (f.url) URL.revokeObjectURL(f.url);
       });
     };
   }, [files]);
+
+  useEffect(() => {
+    setReadAloudState(getReadAloud());
+    const player = new SpeechPlayer((state) => setSpeaking(state !== "idle"));
+    playerRef.current = player;
+    return () => player.stop();
+  }, []);
+
+  // Read the newest finished reply aloud (once), unless the user has switched it off.
+  useEffect(() => {
+    const text = (lastAssistantText || "").trim();
+    if (!readAloud || !text || isThinking || spokenRef.current === text) return;
+    spokenRef.current = text;
+    void (async () => {
+      try {
+        const token = await getToken();
+        if (token) await playerRef.current?.speak(text, token, { language: voiceLanguage(language) });
+      } catch (e) {
+        setVoiceError(e instanceof Error ? e.message : "Couldn't read that aloud.");
+      }
+    })();
+  }, [lastAssistantText, readAloud, isThinking, getToken, language]);
+
+  const handleToggleReadAloud = () => {
+    if (speaking) {
+      playerRef.current?.stop();
+      return;
+    }
+    const next = !readAloud;
+    setReadAloudState(next);
+    setReadAloud(next);
+    if (!next) playerRef.current?.stop();
+    // Don't replay the reply that is already on screen when switching on.
+    if (next) spokenRef.current = (lastAssistantText || "").trim() || null;
+  };
+
+  const handleTranscript = (text: string) => {
+    setVoiceError(null);
+    if (disabled || isThinking) {
+      setInput((prev) => (prev ? `${prev} ${text}` : text));
+      return;
+    }
+    void onSend(text); // voice conversation: spoken question goes straight to the chat flow
+  };
 
   const handleSend = useCallback(async () => {
     const trimmed = input.trim();
@@ -46,6 +100,7 @@ export function ChatInput({ onSend, onStop, disabled, isThinking }: ChatInputPro
       return;
     }
     if ((!trimmed && files.length === 0) || disabled) return;
+    playerRef.current?.stop();
     const selectedFiles = files.map((f) => f.file);
     setInput("");
     setFiles([]);
@@ -80,45 +135,6 @@ export function ChatInput({ onSend, onStop, disabled, isThinking }: ChatInputPro
       if (removed?.url) URL.revokeObjectURL(removed.url);
       return prev.filter((_, i) => i !== index);
     });
-  };
-
-  const toggleRecording = () => {
-    if (isRecording) {
-      recognitionRef.current?.stop();
-      setIsRecording(false);
-      return;
-    }
-
-    const SpeechRecognitionCtor =
-      (window as unknown as { SpeechRecognition?: typeof window.SpeechRecognition }).SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: typeof window.SpeechRecognition }).webkitSpeechRecognition;
-
-    if (!SpeechRecognitionCtor) {
-      alert("Speech recognition is not supported in this browser.");
-      return;
-    }
-
-    const recognition = new SpeechRecognitionCtor();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.lang = "en-US";
-    recognition.onresult = (event: SpeechRecognitionEvent) => {
-      let transcript = "";
-      for (let i = 0; i < event.results.length; i++) {
-        transcript += event.results[i][0].transcript;
-      }
-      setInput(transcript);
-    };
-    recognition.onerror = () => {
-      setIsRecording(false);
-    };
-    recognition.onend = () => {
-      setIsRecording(false);
-    };
-
-    recognitionRef.current = recognition;
-    recognition.start();
-    setIsRecording(true);
   };
 
   const hasContent = input.trim().length > 0 || files.length > 0;
@@ -159,9 +175,15 @@ export function ChatInput({ onSend, onStop, disabled, isThinking }: ChatInputPro
 
             <textarea ref={textareaRef} value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={handleKeyDown} disabled={disabled} placeholder="Ask about Ayurvedic herbs, doshas, remedies..." rows={1} className="flex-1 bg-transparent border-none outline-none resize-none text-sm text-foreground placeholder:text-muted-foreground/50 leading-relaxed max-h-[200px] py-1.5" />
 
-            <button onClick={toggleRecording} disabled={disabled} className={`flex-shrink-0 w-9 h-9 rounded-xl flex items-center justify-center transition-all duration-200 mb-0.5 ${isRecording ? "bg-red-500/20 text-red-400 mic-pulse" : "text-muted-foreground hover:text-foreground hover:bg-white/5"}`} aria-label={isRecording ? "Stop recording" : "Start recording"}>
-              {isRecording ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
-            </button>
+            <ReadAloudToggle enabled={readAloud} speaking={speaking} onToggle={handleToggleReadAloud} disabled={disabled} />
+            <VoiceButton
+              getToken={() => getToken()}
+              onTranscript={handleTranscript}
+              onStart={() => playerRef.current?.stop()}
+              onError={setVoiceError}
+              disabled={disabled}
+              language={language}
+            />
 
             <button onClick={handleSend} disabled={!isThinking && (!hasContent || disabled)} className={`flex-shrink-0 w-9 h-9 rounded-xl flex items-center justify-center transition-all duration-300 mb-0.5 ${isThinking ? "bg-red-500/20 text-red-300 hover:bg-red-500/30" : hasContent ? "bg-ayur-gold text-background hover:bg-ayur-amber" : "bg-white/5 text-muted-foreground/30 cursor-not-allowed"}`} aria-label={isThinking ? "Stop response" : "Send message"}>
               {isThinking ? <Square className="w-4 h-4 fill-current" /> : <Send className="w-4 h-4" />}
@@ -169,6 +191,11 @@ export function ChatInput({ onSend, onStop, disabled, isThinking }: ChatInputPro
           </div>
         </div>
 
+        {voiceError && (
+          <p role="alert" className="text-center text-xs text-red-400/90 mt-2">
+            {voiceError}
+          </p>
+        )}
         <p className="text-center text-[10px] text-muted-foreground/40 mt-2 font-mono">
           Vaidya AI may produce inaccurate information. Always consult a qualified practitioner.
         </p>

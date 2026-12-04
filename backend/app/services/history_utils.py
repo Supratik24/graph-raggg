@@ -17,6 +17,9 @@ def trim_messages_for_llm(
         return []
     max_messages = max(2, max_turns * 2)
     tail = msgs[-max_messages:]
-    while tail and sum(len(str(m.get("content", ""))) for m in tail) > max_chars:
+    while len(tail) > 1 and sum(len(str(m.get("content", ""))) for m in tail) > max_chars:
         tail = tail[1:]
+    if tail and len(str(tail[-1].get("content", ""))) > max_chars:
+        # A single oversize message must not empty the prompt (it would drop the question).
+        tail = [*tail[:-1], {**tail[-1], "content": str(tail[-1]["content"])[:max_chars]}]
     return tail

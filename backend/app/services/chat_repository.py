@@ -70,13 +70,17 @@ class ChatRepository:
         db.flush()
         return row
 
-    def load_messages(self, db: Session, session_id: uuid.UUID) -> list[ChatMessage]:
+    def load_messages(
+        self, db: Session, session_id: uuid.UUID, limit: int = 200
+    ) -> list[ChatMessage]:
+        """Most recent `limit` messages, oldest first (bounds memory on long chats)."""
         stmt = (
             select(ChatMessage)
             .where(ChatMessage.session_id == session_id)
-            .order_by(ChatMessage.created_at.asc())
+            .order_by(ChatMessage.created_at.desc())
+            .limit(limit)
         )
-        return list(db.scalars(stmt).all())
+        return list(reversed(db.scalars(stmt).all()))
 
     def owned_messages_statement(self, session_id: uuid.UUID, clerk_user_id: str):
         return (
