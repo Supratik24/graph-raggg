@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.services.answer_service import ensure_citation
+from app.services.answer_service import ensure_citation, split_followups
 from app.services.auth import AuthUser
 from app.services.chat_agent_graph import ChatAgentGraph
 from app.services.chat_models import message_to_response
@@ -32,6 +32,16 @@ def json_default(value: Any) -> str:
 
 def to_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=json_default, ensure_ascii=False)}\n\n"
+
+
+def _turn_meta(state: dict[str, Any]) -> dict[str, Any]:
+    """Additive client hints: how the turn was handled and how well the index covered it."""
+    return {
+        "kind": state.get("reply_kind") or "answer",  # answer | smalltalk | emergency | offtopic | no_info | ...
+        "quality": state.get("retrieval_quality"),  # strong | weak | none | null
+        "suggestions": state.get("suggestions") or [],  # nearest known topics when coverage is weak/none
+        "language": state.get("lang"),
+    }
 
 
 class ChatOrchestrator:
@@ -68,6 +78,8 @@ class ChatOrchestrator:
 
         return {
             "answer": state["answer"],
+            "followups": state.get("followups", []),
+            **_turn_meta(state),
             "sources": state["sources"],
             "retrieval_query": state["plan"].query,
             "trace_id": trace_id,
@@ -141,7 +153,9 @@ class ChatOrchestrator:
                     if close:
                         close()
                 streamed = "".join(parts)
-                final = ensure_citation(streamed, state.get("context", ""))
+                body, followups = split_followups(streamed)
+                state["followups"] = followups
+                final = ensure_citation(body, state.get("context", ""))
                 if final != streamed:
                     yield ("replace", {"text": final})
 
@@ -152,6 +166,8 @@ class ChatOrchestrator:
                 "done",
                 {
                     "answer": final,
+                    "followups": state.get("followups", []),
+                    **_turn_meta(state),
                     "retrieval_query": state["plan"].query,
                     "trace_id": trace_id,
                     "steps": state.get("steps", []),

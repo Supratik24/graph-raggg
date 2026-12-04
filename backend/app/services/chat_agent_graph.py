@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -11,9 +12,16 @@ from app.config import settings
 from app.memory import get_memory_store
 from app.models.chat import ChatMessage, ChatSession
 from app.models.session_upload import SessionUpload
-from app.services.answer_service import AnswerService
+from app.services.answer_service import AnswerService, split_followups
 from app.services.auth import AuthUser, verify_session_user
 from app.services.chat_models import RetrievalPlan, UploadContext, agent_step
+from app.services import chat_memory
+from app.services.chat_intents import (
+    is_serious_question,
+    no_info_reply,
+    render as render_template,
+    triage,
+)
 from app.services.chat_planner import ChatPlanner
 from app.services.chat_repository import ChatRepository
 from app.services.chat_verification import ChatVerificationService
@@ -25,6 +33,7 @@ from app.services.language_preferences import (
 )
 from app.services.observability import traced_stage
 from app.services.retrieval_service import RetrievalService
+from app.services.topic_classifier import classify_topic_llm, english_query, needs_english_query
 from app.services.topic_guard import is_ayurveda_related, off_topic_response
 from app.services.upload_context import UploadContextService
 from app.services.prescription_upload_service import process_existing_upload
@@ -34,6 +43,16 @@ try:
 except Exception:  # pragma: no cover - keeps local dev alive before pip install.
     END = "__end__"
     StateGraph = None  # type: ignore[assignment]
+
+
+_HEALTH_HINT = re.compile(
+    r"\b(pain|ache|aching|cough|cold|fever|sleep|insomnia|stress|anxiety|digest\w*|stomach|gas|acid\w*|"
+    r"constipat\w*|skin|hair|weight|diet|food|eat|drink|tea|oil|immun\w*|energy|tired|fatigue|headache|"
+    r"remed\w*|cure|natural|treat\w*|symptom\w*|health\w*|body|detox|season\w*|period|menstrua\w*|"
+    r"joint|back|throat|cleanse|massage|yoga|breath\w*)\b",
+    re.I,
+)
+_NOISE_KINDS = {"smalltalk", "gibberish", "spam", "abusive", "too_long", "injection", "offtopic", "no_info"}
 
 
 COMPLEX_MARKERS = {
@@ -86,6 +105,15 @@ class ChatGraphState(TypedDict, total=False):
     off_topic: bool
     direct_answer: str | None
     direct_summary_delta: str
+    english_query: str | None  # English search query for non-English messages
+    effective_content: str  # user text with prompt-injection sentences removed
+    reply_kind: str  # smalltalk | emergency | offtopic | no_info | ... (for the client)
+    lang: str
+    preamble: str | None
+    retrieval_quality: str  # strong | weak | none
+    suggestions: list[str]
+    followups: list[str]
+    extras: dict[str, Any]
     tool_steps: int
     steps: list[dict[str, str]]
     # Streaming only: callback(event, data) fired as agent steps happen.
@@ -207,13 +235,28 @@ class ChatAgentGraph:
         supplement = "\n\n".join(state.get("supplement_parts", [])).strip() or None
         state["supplement"] = supplement
         self._append_step(state, "answer", "Preparing answer")
-        return self.answerer.stream(
+        deltas = self.answerer.stream(
             state["trimmed_messages"],
             state.get("session_summary"),
             state["context"],
             state.get("language"),
             supplement,
+            extras=state.get("extras") or None,
         )
+        preamble = state.get("preamble")
+        if not preamble:
+            return deltas
+
+        def with_preamble() -> Iterator[str]:
+            yield preamble
+            try:
+                yield from deltas
+            finally:
+                close = getattr(deltas, "close", None)
+                if close:
+                    close()
+
+        return with_preamble()
 
     def finish_stream(self, state: ChatGraphState) -> ChatGraphState:
         return self._save_assistant_message(state)
@@ -294,20 +337,68 @@ class ChatAgentGraph:
             )
         state["user_row"] = user_row
         state["trimmed_messages"] = trimmed
-        state["off_topic"] = not is_ayurveda_related(
-            state["user_content"],
-            has_uploads=bool(state["uploads"]),
-            recent_messages=trimmed,
+        self._triage(state, trimmed)
+        return state
+
+    def _triage(self, state: ChatGraphState, trimmed: list[dict[str, Any]]) -> None:
+        """Decide, before any retrieval/LLM work: emergency, special input, off-topic, normal."""
+        text = state["user_content"]
+        has_uploads = bool(state["uploads"])
+        prior_users = [
+            str(m.get("content") or "") for m in trimmed[:-1] if m.get("role") == "user"
+        ]
+        tri = triage(
+            text,
+            request_language=state.get("language"),
+            session_summary=state.get("session_summary"),
+            recent_user_texts=prior_users,
+            has_uploads=has_uploads,
         )
-        language = requested_language(state["user_content"])
-        if language:
+        state["lang"] = tri.lang
+        if tri.lang != "en":
+            state["language"] = tri.lang
+        state["preamble"] = tri.preamble
+        state["reply_kind"] = ""
+        state["extras"] = {"caution": tri.caution} if tri.caution else {}
+        effective = tri.text or text
+        state["effective_content"] = effective
+        if effective != text and trimmed:  # prompt-injection sentences never reach the model
+            trimmed[-1] = {**trimmed[-1], "content": effective}
+
+        off = not is_ayurveda_related(
+            effective, has_uploads=has_uploads, recent_messages=trimmed
+        )
+        chitchat = False
+        if not tri.direct and not has_uploads:
+            native = bool(re.search(r"[\u0900-\u097F\u0C80-\u0CFF]", effective))
+            if native or (off and _HEALTH_HINT.search(effective)):
+                label = classify_topic_llm(effective)
+                if label == "offtopic":
+                    off = True
+                elif label == "chitchat":
+                    chitchat = True
+                elif label in ("ayurveda", "contextual"):
+                    off = False
+        state["off_topic"] = off
+
+        language = requested_language(text)
+        state["direct_answer"] = None
+        state["direct_summary_delta"] = ""
+        if tri.kind in ("emergency", "self_harm"):
+            state["direct_answer"], state["reply_kind"] = tri.reply, tri.kind
+        elif language:
             state["language"] = language
             state["direct_answer"] = language_acknowledgement(language)
             state["direct_summary_delta"] = language_summary_delta(language)
-        else:
-            state["direct_answer"] = None
-            state["direct_summary_delta"] = ""
-        return state
+            state["reply_kind"] = "preference"
+        elif tri.direct:
+            state["direct_answer"] = tri.reply
+            state["reply_kind"] = "smalltalk" if tri.kind == "smalltalk" else tri.kind
+        elif chitchat:
+            state["direct_answer"] = render_template("greeting", tri.lang, text)
+            state["reply_kind"] = "smalltalk"
+        elif off:
+            state["reply_kind"] = "offtopic"
 
     def _route_after_user_message(self, state: ChatGraphState) -> str:
         if state.get("direct_answer"):
@@ -315,7 +406,13 @@ class ChatAgentGraph:
         return "refuse" if state.get("off_topic") else "plan"
 
     def _direct_answer(self, state: ChatGraphState) -> ChatGraphState:
-        self._append_step(state, "preference", "Saving preference")
+        kind = state.get("reply_kind") or "preference"
+        if kind in ("emergency", "self_harm"):
+            self._append_step(state, "safety", "Safety check")
+        elif kind == "preference":
+            self._append_step(state, "preference", "Saving preference")
+        else:
+            self._append_step(state, "chat", "Replying")
         state["plan"] = RetrievalPlan(
             query=state["user_content"][:500],
             summary_delta=state.get("direct_summary_delta", ""),
@@ -332,7 +429,8 @@ class ChatAgentGraph:
         state["sources"] = []
         state["context"] = ""
         state["supplement"] = None
-        state["answer"] = off_topic_response()
+        state["answer"] = render_template("offtopic", state.get("lang") or "en", state["user_content"])
+        state["reply_kind"] = "offtopic"
         return state
 
     def _plan_context(self, state: ChatGraphState) -> ChatGraphState:
@@ -342,9 +440,19 @@ class ChatAgentGraph:
             plan = self.planner.build_plan(
                 state["trimmed_messages"],
                 state.get("session_summary"),
-                state["user_content"],
+                state.get("effective_content") or state["user_content"],
             )
             upload_ctx = self.upload_context.build_context(state["uploads"])
+        extras = state.setdefault("extras", {})
+        summary = state.get("session_summary")
+        extras["user_facts"] = chat_memory.facts_block(summary)
+        if chat_memory.asks_about_own_dosha(state["user_content"]):
+            extras["prakriti"] = chat_memory.prakriti_block(state.get("db"), state.get("auth_user"))
+        state["english_query"] = None
+        if needs_english_query(
+            plan.query, state.get("lang") or "en", bool(chat_memory.find_focus_entities(plan.query))
+        ):
+            state["english_query"] = english_query(plan.query)
         state["plan"] = plan
         state["upload_ctx"] = upload_ctx
         state["supplement_parts"] = [upload_ctx.supplement_text] if upload_ctx.supplement_text else []
@@ -360,6 +468,55 @@ class ChatAgentGraph:
     def _route_after_plan(self, state: ChatGraphState) -> str:
         return "loop" if state.get("use_autonomous_loop") else "fast"
 
+    def _retrieval_args(self, state: ChatGraphState) -> tuple[str, str | None, str, str | None]:
+        plan = state["plan"]
+        english = state.get("english_query")
+        return (
+            english or plan.query,
+            state["upload_ctx"].secondary_query,
+            str(state["session_id"]),
+            plan.query if english else None,
+        )
+
+    def _retrieve(
+        self, query: str, secondary: str | None, session_id: str, original: str | None = None
+    ) -> tuple[str, list[dict[str, Any]], str, list[str]]:
+        """Retrieval plus a coverage signal; works with services lacking the signal.
+
+        ``query`` is the English search query when one was produced; ``original`` is the
+        user's own wording, searched alongside it.
+        """
+        with_quality = getattr(self.retrieval, "retrieve_with_quality", None)
+        if with_quality is not None:
+            if original and original != query:
+                return with_quality(query, secondary, session_id, extra_queries=[original])
+            return with_quality(query, secondary, session_id)
+        context, sources = self.retrieval.retrieve(query, secondary, session_id)
+        return context, sources, "strong", []
+
+    def _apply_quality(
+        self, state: ChatGraphState, context: str, sources: list[dict[str, Any]], quality: str, suggestions: list[str]
+    ) -> None:
+        has_supplement = bool("".join(state.get("supplement_parts", [])).strip())
+        if has_supplement and quality != "strong":
+            quality = "strong"  # uploads carry the answer; retrieval only enriches
+        state["retrieval_quality"] = quality
+        state["suggestions"] = suggestions
+        extras = state.setdefault("extras", {})
+        extras["quality"] = quality
+        extras["suggestions"] = suggestions
+        state["context"], state["sources"] = context, sources
+        if quality == "none":
+            state["context"], state["sources"] = "", []
+            if (state.get("lang") or "en") == "en" and not has_supplement and not state.get("english_query"):
+                # Nothing relevant is indexed: a templated honest answer beats a model
+                # improvising one, and skips the expensive call entirely.
+                serious = is_serious_question(state["user_content"]) or bool(extras.get("caution"))
+                state["answer"] = no_info_reply(
+                    "en", suggestions, serious, state["user_content"]
+                )
+                state["reply_kind"] = "no_info"
+
     def _fast_tools(self, state: ChatGraphState) -> ChatGraphState:
         trace_id = state["trace_id"]
         session_id = state["session_id"]
@@ -367,10 +524,8 @@ class ChatAgentGraph:
         plan = state["plan"]
         with ThreadPoolExecutor(max_workers=2) as executor:
             retrieval_future = executor.submit(
-                self.retrieval.retrieve,
-                plan.query,
-                upload_ctx.secondary_query,
-                str(session_id),
+                self._retrieve,
+                *self._retrieval_args(state),
             )
             verify_future = None
             if state.get("needs_verification"):
@@ -382,14 +537,13 @@ class ChatAgentGraph:
                     upload_ctx.supplement_text,
                 )
             with traced_stage(trace_id, session_id, "chat.retrieve"):
-                context, sources = retrieval_future.result()
+                context, sources, quality, suggestions = retrieval_future.result()
             if verify_future is not None:
                 with traced_stage(trace_id, session_id, "chat.verify"):
                     verify_block = verify_future.result()
                     if verify_block:
                         state["supplement_parts"].append(verify_block)
-        state["context"] = context
-        state["sources"] = sources
+        self._apply_quality(state, context, sources, quality, suggestions)
         return state
 
     def _bounded_tool_loop(self, state: ChatGraphState) -> ChatGraphState:
@@ -399,8 +553,8 @@ class ChatAgentGraph:
         plan = state["plan"]
 
         with traced_stage(trace_id, session_id, "chat.agent.retrieve"):
-            context, sources = self.retrieval.retrieve(
-                plan.query, upload_ctx.secondary_query, str(session_id)
+            context, sources, quality, suggestions = self._retrieve(
+                *self._retrieval_args(state)
             )
             state["tool_steps"] += 1
 
@@ -420,14 +574,16 @@ class ChatAgentGraph:
             self._append_step(state, "compare", "Comparing sources")
             state["tool_steps"] += 1
 
-        state["context"] = context
-        state["sources"] = sources
+        self._apply_quality(state, context, sources, quality, suggestions)
         return state
 
     def _generate_answer(self, state: ChatGraphState) -> ChatGraphState:
         trace_id = state["trace_id"]
         session_id = state["session_id"]
         supplement = "\n\n".join(state["supplement_parts"]).strip() or None
+        if state.get("reply_kind") == "no_info" and state.get("answer"):
+            state["supplement"] = supplement
+            return state
         with traced_stage(trace_id, session_id, "chat.answer"):
             answer = self.answerer.answer(
                 state["trimmed_messages"],
@@ -435,7 +591,12 @@ class ChatAgentGraph:
                 state["context"],
                 state.get("language"),
                 supplement,
+                extras=state.get("extras") or None,
             )
+        if state.get("preamble"):
+            answer = f"{state['preamble']}{answer}"
+        answer, followups = split_followups(answer)
+        state["followups"] = followups
         state["supplement"] = supplement
         state["answer"] = answer
         self._append_step(state, "answer", "Preparing answer")
@@ -447,7 +608,7 @@ class ChatAgentGraph:
         with traced_stage(trace_id, session_id, "chat.save_assistant"):
             state["memory"].merge_summary_delta(state["session"], state["plan"].summary_delta)
             remember_turn = getattr(state["memory"], "remember_turn", None)
-            if remember_turn:
+            if remember_turn and state.get("reply_kind") not in _NOISE_KINDS:
                 remember_turn(state["session"], state["user_content"], state["answer"])
             self.repo.touch_session(state["session"])
             assistant_row = self.repo.add_message(

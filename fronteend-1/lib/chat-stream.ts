@@ -1,4 +1,5 @@
 import type { AgentStep, MessageItem, SourceItem } from "@/lib/rag-api"
+import type { AnswerKind, AnswerQuality } from "@/lib/answer-meta"
 import { ApiError, apiUrl, authHeaders, parseResponse } from "@/lib/rag-api"
 
 /** Payload of the final `done` event of POST /sessions/{id}/chat/stream. */
@@ -12,6 +13,13 @@ export type ChatStreamDone = {
   assistant_message_id: string
   user_message: MessageItem
   assistant_message: MessageItem
+  /** 0-3 suggested next questions. Not persisted: only present in this event. */
+  followups?: string[]
+  kind?: AnswerKind | (string & {})
+  quality?: AnswerQuality | null
+  /** Nearest known topics when coverage is weak/none. */
+  suggestions?: string[]
+  language?: string
 }
 
 export type ChatStreamHandlers = {

@@ -7,10 +7,13 @@ import Link from "next/link";
 import { useAuth } from "@/lib/auth";
 import { ChatHeader } from "@/components/chat/chat-header";
 import { ChatSidebar } from "@/components/chat/chat-sidebar";
-import { ChatMessages, fromApiMessage, type ChatMessage, type DoshaQuizState } from "@/components/chat/chat-messages";
+import { ChatMessages, fromApiMessage, type ChatMessage, type DoshaQuizState, type PhotoState } from "@/components/chat/chat-messages";
 import { ChatInput } from "@/components/chat/chat-input";
 import { streamChat, type ChatStreamDone } from "@/lib/chat-stream";
 import herbImages from "@/lib/herb-images.json";
+import { TokenSmoother } from "@/lib/stream-smoother";
+import { extractPlantSubject, isJunkKeyword } from "@/lib/photo-subject";
+import { shouldShowPhotos } from "@/lib/answer-meta";
 import { calculateResults, doshaProfiles, quizQuestions, type Dosha } from "@/lib/prakriti-data";
 import { generateQuiz, savePrakritiResult } from "@/lib/prakriti-api";
 import {
@@ -234,6 +237,7 @@ function ChatApp() {
   const searchParams = useSearchParams();
   const herbParam = searchParams.get("herb");
   const herbSentRef = useRef(false);
+  const lastSendRef = useRef<{ text: string; files?: File[] } | null>(null);
   const bootStartedRef = useRef(false);
   const creatingSessionRef = useRef<Promise<string> | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -246,7 +250,7 @@ function ChatApp() {
   // Text of the newest reply produced live in this session; ChatInput reads it aloud (server TTS) when enabled.
   const [liveReplyText, setLiveReplyText] = useState<string | null>(null);
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
-  const [photosByMessageId, setPhotosByMessageId] = useState<Record<string, UnsplashPhoto[]>>({});
+  const [photosByMessageId, setPhotosByMessageId] = useState<Record<string, PhotoState>>({});
   const [abortController, setAbortController] = useState<AbortController | null>(null);
   const [agentSteps, setAgentSteps] = useState<AgentStep[]>([]);
   const [doshaQuiz, setDoshaQuiz] = useState<DoshaQuizState | null>(null);
@@ -387,6 +391,13 @@ function ChatApp() {
   }, [activeSessionId, withFreshToken, refreshSessions, loadMessages, deletingSessionId, friendlyError]);
 
   const loadUnsplashForMessage = useCallback(async (userText: string, message: ChatMessage) => {
+    const setPhotos = (value: PhotoState | null) =>
+      setPhotosByMessageId((prev) => {
+        const next = { ...prev };
+        if (value === null) delete next[message.id];
+        else next[message.id] = value;
+        return next;
+      });
     try {
       const loweredMessage = message.content.toLowerCase();
       if (
@@ -394,23 +405,44 @@ function ChatApp() {
         loweredMessage.startsWith("i am focused on ayurveda") ||
         loweredMessage.includes("only help with ayurveda")
       ) return;
-      const localPhotos = localHerbPhotos(`${userText}\n${message.content}`);
+
+      // Which plant is this about? Decide from the question first, then the answer's first bold name.
+      const subject = extractPlantSubject(userText, message.content);
+
+      // Curated library photos, matched on the question/subject only (not on every herb the answer mentions).
+      const localPhotos = localHerbPhotos(`${userText}\n${subject ?? ""}`);
       if (localPhotos.length) {
-        setPhotosByMessageId((prev) => ({ ...prev, [message.id]: localPhotos }));
+        setPhotos(localPhotos);
         return;
       }
+
+      setPhotos("loading");
+      // Cheap gate: is this a plant/herb conversation at all? Keep the text short; the backend only scans it.
       const intent = await withFreshToken((authToken) =>
-        postJson<UnsplashIntent>("/unsplash/intent", { text: `${userText}\n\n${message.content}` }, authToken)
+        postJson<UnsplashIntent>(
+          "/unsplash/intent",
+          { text: `${userText}\n\n${message.content.slice(0, 600)}` },
+          authToken
+        )
       );
-      if (!intent.show_images || !intent.keyword) return;
-      const photos = await withFreshToken((authToken) =>
-        postJson<UnsplashPhoto[]>("/unsplash/search", { keyword: intent.keyword, per_page: 3 }, authToken)
-      );
-      if (photos.length) {
-        setPhotosByMessageId((prev) => ({ ...prev, [message.id]: photos }));
+      if (!intent.show_images) {
+        setPhotos(null);
+        return;
       }
+      const keyword = subject
+        ? /plant|herb|flower|tree|leaf/i.test(subject) ? subject : `${subject} plant`
+        : intent.keyword && !isJunkKeyword(intent.keyword) ? intent.keyword : "";
+      if (!keyword) {
+        setPhotos(null);
+        return;
+      }
+      const photos = await withFreshToken((authToken) =>
+        postJson<UnsplashPhoto[]>("/unsplash/search", { keyword, per_page: 3 }, authToken)
+      );
+      setPhotos(photos.length ? photos : null);
     } catch {
-      // Unsplash is decorative; chat should stay quiet if it is unavailable.
+      // Photos are decorative: never surface an error, just drop the skeleton.
+      setPhotos(null);
     }
   }, [withFreshToken]);
 
@@ -572,6 +604,7 @@ function ChatApp() {
       return;
     }
     setError("");
+    lastSendRef.current = { text: content, files };
     setIsTyping(true);
     setAgentSteps(predictedSteps(content, Boolean(files?.length)));
     const controller = new AbortController();
@@ -601,6 +634,8 @@ function ChatApp() {
       const chatBody = { content, language: null, upload_ids: uploadIds };
       const streamId = `stream-${Date.now()}`;
       let streamed = "";
+      const reducedMotion =
+        typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
       let streamSources: ChatMessage["sources"] = null;
       let bubbleShown = false;
       const showStream = (text: string) => {
@@ -619,8 +654,10 @@ function ChatApp() {
         );
       };
       const applyDone = (done: ChatStreamDone) => {
-        const realUser = fromApiMessage(done.user_message);
-        const realAssistant = fromApiMessage(done.assistant_message);
+        // Keep the optimistic/stream React keys so the bubbles are updated in place, not remounted.
+        const realUser = { ...fromApiMessage(done.user_message), clientKey: optimisticId };
+        const meta = { kind: done.kind, quality: done.quality, followups: done.followups, suggestions: done.suggestions, language: done.language };
+        const realAssistant = { ...fromApiMessage(done.assistant_message), clientKey: streamId, meta };
         setMessages((prev) => [
           ...prev.filter((message) => message.id !== optimisticId && message.id !== streamId),
           realUser,
@@ -628,7 +665,8 @@ function ChatApp() {
         ]);
         speak(realAssistant.content);
         if (done.steps?.length) setAgentSteps(done.steps);
-        loadUnsplashForMessage(content, realAssistant);
+        // No photos for refusals, small talk, crisis messages or answers with no grounding.
+        if (shouldShowPhotos(meta)) loadUnsplashForMessage(content, realAssistant);
         if (done.session_title) {
           setSessions((prev) => prev.map((session) =>
             session.id === sessionId ? { ...session, title: done.session_title || session.title } : session
@@ -636,6 +674,8 @@ function ChatApp() {
         }
       };
 
+      // Releases text at a steady pace (ChatGPT-like) instead of in network-sized bursts.
+      const smoother = new TokenSmoother((shown) => showStream(shown), { reducedMotion });
       let streamFailed: unknown = null;
       setAgentSteps([]);
       try {
@@ -649,15 +689,20 @@ function ChatApp() {
                 setAgentSteps((prev) => (prev.some((existing) => existing.key === step.key) ? prev : [...prev, step])),
               onSources: (sources) => {
                 streamSources = sources;
+                if (bubbleShown) showStream(streamed);
               },
-              onToken: (text) => showStream(streamed + text),
-              onReplace: (text) => showStream(text),
-              onDone: applyDone,
+              onToken: (text) => smoother.push(text),
+              onReplace: (text) => smoother.replace(text),
+              onDone: (done) => {
+                smoother.flush();
+                applyDone(done);
+              },
             },
             controller.signal
           )
         );
       } catch (exc) {
+        smoother.flush(); // show everything that already arrived, then stop
         if (exc instanceof DOMException && exc.name === "AbortError") {
           // Stop pressed: keep what already arrived (the server saves it too).
           setMessages((prev) => prev.map((message) => (message.id === streamId ? { ...message, streaming: false } : message)));
@@ -722,6 +767,28 @@ function ChatApp() {
     handleSend(text);
   }, [handleSend]);
 
+  // Ask the most recent question again.
+  const handleRegenerate = useCallback(() => {
+    if (isTyping) return;
+    const lastUser = [...messages].reverse().find((m) => m.role === "user");
+    if (lastUser?.content) handleSend(lastUser.content);
+  }, [handleSend, isTyping, messages]);
+
+  const handleRetry = useCallback(() => {
+    const last = lastSendRef.current;
+    if (last && !isTyping) handleSend(last.text, last.files);
+  }, [handleSend, isTyping]);
+
+  // Esc stops a response in progress.
+  useEffect(() => {
+    if (!isTyping) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") handleStop();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isTyping, handleStop]);
+
   // Auto-send herb query when navigating from plant detail page
   useEffect(() => {
     if (herbParam && isLoaded && isSignedIn && !herbSentRef.current && !isTyping && messages.length === 0) {
@@ -737,8 +804,13 @@ function ChatApp() {
         onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}
       />
       {error && (
-        <div className="relative z-40 bg-destructive/15 border-b border-destructive/30 px-4 py-2 text-sm text-red-200">
-          {error}
+        <div role="alert" className="relative z-40 flex items-center justify-between gap-3 bg-destructive/15 border-b border-destructive/30 px-4 py-2 text-sm text-red-200">
+          <span>{error}</span>
+          {lastSendRef.current && !isTyping && (
+            <button type="button" onClick={handleRetry} className="shrink-0 rounded-md border border-red-300/30 px-2.5 py-1 text-xs hover:bg-red-300/10 transition-colors">
+              Try again
+            </button>
+          )}
         </div>
       )}
       <div className="flex-1 flex overflow-hidden relative">
@@ -761,6 +833,8 @@ function ChatApp() {
             photosByMessageId={photosByMessageId}
             doshaQuiz={doshaQuiz}
             onSuggestionClick={handleSuggestionClick}
+            onRegenerate={handleRegenerate}
+            onFollowup={handleSuggestionClick}
             onDoshaSelect={handleDoshaSelect}
             onDoshaNext={handleDoshaNext}
             onDoshaBack={handleDoshaBack}

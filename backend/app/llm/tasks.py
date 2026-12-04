@@ -28,8 +28,9 @@ def run_rag_answer_agent(
     context_block: str,
     language: str | None,
     supplement_block: str | None = None,
+    extras: dict[str, Any] | None = None,
 ) -> str:
-    return rag_answer.run(messages, session_summary, context_block, language, supplement_block)
+    return rag_answer.run(messages, session_summary, context_block, language, supplement_block, extras)
 
 
 def stream_rag_answer_agent(
@@ -38,8 +39,9 @@ def stream_rag_answer_agent(
     context_block: str,
     language: str | None,
     supplement_block: str | None = None,
+    extras: dict[str, Any] | None = None,
 ) -> Iterator[str]:
-    return rag_answer.stream(messages, session_summary, context_block, language, supplement_block)
+    return rag_answer.stream(messages, session_summary, context_block, language, supplement_block, extras)
 
 
 def is_prescription_keyword_match(text: str) -> bool:

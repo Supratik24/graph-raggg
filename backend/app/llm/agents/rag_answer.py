@@ -43,6 +43,11 @@ Answer the user's latest question naturally using the supplied retrieved context
 - For medication or prescription uploads, tell the user to confirm use, dose, substitutions, and interactions with a doctor/pharmacist. Explain visible medicines and likely safety considerations, but do not prescribe.
 - If the user asks "suggest medicine", prefer safe categories: extracted medicine names from the upload, retrieved Ayurveda/herb references, and clinician-check guidance. Avoid definitive drug recommendations.
 - Avoid repetitive disclaimers.
+- Resolve pronouns and short follow-ups ("it", "what about pregnancy?", "compare it with ginger") using SESSION_SUMMARY (its "Focus:" line is the current subject) and the recent dialogue, then answer about that subject directly.
+- USER_FACTS (allergies, conditions, medicines, pregnancy, dosha) are things the user told us: take them into account and flag any conflict with a suggestion (e.g. an herb that conflicts with a stated condition or medicine). Never invent facts about the user.
+- If COVERAGE is "weak" or "none": say plainly what the indexed sources do and do not cover, do NOT answer from general knowledge as if it were sourced, do NOT invent doses, ingredients, or citations, offer the listed CLOSE_TOPICS as options (2-3), and suggest rephrasing with the herb/condition name. For medication, pregnancy, children or serious-symptom questions also recommend checking with a qualified doctor or vaidya. If COVERAGE is "weak" and the context does contain a partially relevant passage, you may use it with a clear note that it only partly covers the question.
+- When COVERAGE is "strong" and the answer is complete, you may end with up to three short suggested follow-up questions on a final line starting with "Follow-ups:" separated by " | ". Skip them for very short answers, safety refusals, or when unsure.
+- Never use the form "Source: [n]" unless it truly supports the claim; do not cite in COVERAGE weak/none answers unless you used a passage.
 
 ## Output Format
 Return natural text for the user. Do not force a fixed section format unless it helps the answer.
@@ -55,14 +60,34 @@ def build_messages(
     context_block: str,
     language: str | None,
     supplement_block: str | None = None,
+    extras: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    extras = extras or {}
     context_parts = [
         "SESSION_SUMMARY (conversation memory only):",
         (session_summary or "").strip() or "(none)",
-        "",
-        "RETRIEVED_CONTEXT:",
-        context_block.strip() or "(No matching chunks were found in the vector store.)",
     ]
+    if extras.get("user_facts"):
+        context_parts.extend(["", f"USER_FACTS: {extras['user_facts']}"])
+    if extras.get("prakriti"):
+        context_parts.extend(["", f"USER_PRAKRITI: {extras['prakriti']}"])
+    if extras.get("caution"):
+        context_parts.extend(["", f"SAFETY_NOTE: {extras['caution']}"])
+    quality = extras.get("quality")
+    if quality in ("weak", "none"):
+        close = ", ".join(extras.get("suggestions") or []) or "(none found)"
+        context_parts.extend(["", f"COVERAGE: {quality}", f"CLOSE_TOPICS: {close}"])
+        if quality == "none":
+            context_block = ""
+    elif quality == "strong":
+        context_parts.extend(["", "COVERAGE: strong"])
+    context_parts.extend(
+        [
+            "",
+            "RETRIEVED_CONTEXT:",
+            context_block.strip() or "(No matching chunks were found in the vector store.)",
+        ]
+    )
     if supplement_block and supplement_block.strip():
         context_parts.extend(
             ["", "UPLOAD_OR_WEB_SUPPLEMENT:", untrusted("upload_or_web", supplement_block.strip())]
@@ -87,10 +112,11 @@ def run(
     context_block: str,
     language: str | None,
     supplement_block: str | None = None,
+    extras: dict[str, Any] | None = None,
 ) -> str:
     return complete_chat(
         model=settings.openai_chat_model,
-        messages=build_messages(messages, session_summary, context_block, language, supplement_block),
+        messages=build_messages(messages, session_summary, context_block, language, supplement_block, extras),
         temperature=0.2,
     )
 
@@ -101,10 +127,11 @@ def stream(
     context_block: str,
     language: str | None,
     supplement_block: str | None = None,
+    extras: dict[str, Any] | None = None,
 ) -> Iterator[str]:
     """Same prompt as `run`, yielded as text deltas."""
     return stream_chat(
         model=settings.openai_chat_model,
-        messages=build_messages(messages, session_summary, context_block, language, supplement_block),
+        messages=build_messages(messages, session_summary, context_block, language, supplement_block, extras),
         temperature=0.2,
     )

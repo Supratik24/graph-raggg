@@ -112,7 +112,13 @@ export function ChatInput({ onSend, onStop, disabled, isThinking, lastAssistantT
   }, [input, files, onSend, disabled, isThinking, onStop]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Escape" && isThinking) {
+      e.preventDefault();
+      onStop?.();
+      return;
+    }
+    // Enter sends, Shift+Enter inserts a newline (and never send mid-IME-composition).
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSend();
     }
@@ -140,7 +146,7 @@ export function ChatInput({ onSend, onStop, disabled, isThinking, lastAssistantT
   const hasContent = input.trim().length > 0 || files.length > 0;
 
   return (
-    <div className="relative z-10 pb-4 px-4">
+    <div className="relative z-10 pb-3 sm:pb-4 px-2.5 sm:px-4">
       <div className="max-w-3xl mx-auto">
         {files.length > 0 && (
           <div className="flex flex-wrap gap-2 mb-3 p-3 rounded-xl glass-card">
@@ -173,7 +179,7 @@ export function ChatInput({ onSend, onStop, disabled, isThinking, lastAssistantT
             </button>
             <input ref={fileInputRef} type="file" multiple accept="application/pdf,image/png,image/jpeg,image/webp,text/plain,text/markdown,.pdf,.png,.jpg,.jpeg,.webp,.txt,.md" onChange={handleFileSelect} className="hidden" />
 
-            <textarea ref={textareaRef} value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={handleKeyDown} disabled={disabled} placeholder="Ask about Ayurvedic herbs, doshas, remedies..." rows={1} className="flex-1 bg-transparent border-none outline-none resize-none text-sm text-foreground placeholder:text-muted-foreground/50 leading-relaxed max-h-[200px] py-1.5" />
+            <textarea ref={textareaRef} value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={handleKeyDown} disabled={disabled} placeholder={isThinking ? "Vaidya is replying\u2026 press Esc to stop" : "Ask about Ayurvedic herbs, doshas, remedies..."} rows={1} className="flex-1 bg-transparent border-none outline-none resize-none text-sm text-foreground placeholder:text-muted-foreground/50 leading-relaxed max-h-[200px] py-1.5 disabled:cursor-not-allowed disabled:opacity-50" />
 
             <ReadAloudToggle enabled={readAloud} speaking={speaking} onToggle={handleToggleReadAloud} disabled={disabled} />
             <VoiceButton

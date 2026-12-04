@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from app import chroma_store
@@ -293,6 +293,41 @@ class RetrievalResult:
     context: str
     sources: list[dict[str, Any]]
     mode: str  # 'local' | 'global' (the mode that actually produced the context)
+    # How well the index covers the question: 'strong' | 'weak' | 'none'. Callers use it
+    # to avoid confident answers from irrelevant passages (vector search always returns
+    # *something*, so "no hits" never happens by itself).
+    quality: str = "strong"
+    # Closest known topics (entity names) to offer when quality is weak/none.
+    suggestions: list[str] = field(default_factory=list)
+
+
+_SPECIFIC_TYPES = frozenset(
+    {"Herb", "Condition", "Formulation", "Food", "Therapy", "Practice", "BodySystem"}
+)
+# Cosine-distance bands (text-embedding-3-small); calibrated on the real index.
+_UNIT_STRONG = 0.55
+_UNIT_WEAK = 0.70
+_ENTITY_STRONG = 0.45
+
+
+def assess_quality(
+    unit_best: float | None,
+    entity_best: float | None,
+    specific_seed_count: int,
+    herb_blocks: int,
+) -> str:
+    """Pure helper: 'strong' | 'weak' | 'none' from retrieval evidence."""
+    if herb_blocks or specific_seed_count:
+        return "strong"
+    if entity_best is not None and entity_best <= _ENTITY_STRONG:
+        return "strong"
+    if unit_best is not None and unit_best <= _UNIT_STRONG:
+        return "strong"
+    if (unit_best is not None and unit_best <= _UNIT_WEAK) or (
+        entity_best is not None and entity_best <= _ENTITY_MAX_DIST
+    ):
+        return "weak"
+    return "none"
 
 
 def graph_retrieve(
@@ -365,6 +400,8 @@ def retrieve_detailed(
     blocks = _Blocks()
     support_ids: list[str] = []
     herb_blocks = 0
+    entity_rows: list[Row] = []
+    specific_seeds = 0
 
     if has_graph:
         entity_rows = [
@@ -378,6 +415,12 @@ def retrieve_detailed(
             if r[3] <= _COMMUNITY_MAX_DIST
         ]
         seeds = _seed_keys(kg, qs, entity_rows)
+        specific_seeds = sum(
+            1
+            for q in qs
+            for key in kg.find_entities(q)
+            if kg.node(key)["type"] in _SPECIFIC_TYPES and kg.g.degree(key) >= 2
+        )
         candidates = _expand(kg, seeds, settings.graph_expand_candidates) if seeds else []
         cand_keys = [c[0] for c in candidates]
         focus = set(seeds) | set(cand_keys)
@@ -467,4 +510,34 @@ def retrieve_detailed(
         blocks.add("passage", src, str(meta.get("source_type") or "document"), doc, doc)
 
     ctx, srcs = blocks.result()
-    return RetrievalResult(ctx, srcs, "local")
+    unit_best = unit_rows[0][3] if unit_rows else None
+    entity_best = entity_rows[0][3] if entity_rows else None
+    quality = assess_quality(unit_best, entity_best, specific_seeds, herb_blocks)
+    suggestions: list[str] = []
+    if quality != "strong" and has_graph:
+        suggestions = _nearest_topics(kg, embeddings, session_id)
+    return RetrievalResult(ctx, srcs, "local", quality, suggestions)
+
+
+def _nearest_topics(
+    kg: KnowledgeGraph, embeddings: list[list[float]], session_id: str | None, n: int = 3
+) -> list[str]:
+    """Closest herbs/conditions/etc. in the index, ignoring the relevance cutoff."""
+    try:
+        rows = _search(embeddings, 12, session_id, ("entity",))
+    except Exception as exc:  # suggestions are a nicety; never fail retrieval on them
+        logger.warning("Nearest-topic lookup failed: %s", exc)
+        return []
+    out: list[str] = []
+    for doc_id, _doc, meta, _dist in rows:
+        key = str(meta.get("node_key") or doc_id.removeprefix("entity:"))
+        if key not in kg.g or kg.is_hub(key):
+            continue
+        node = kg.node(key)
+        if node["type"] not in _SPECIFIC_TYPES or kg.g.degree(key) < 2:
+            continue
+        if node["name"] not in out:
+            out.append(node["name"])
+        if len(out) >= n:
+            break
+    return out
