@@ -261,3 +261,9 @@ def test_prakriti_focus_accepts_chat_page_value():
     GenerateQuizRequest(
         focus="chat dosha analysis with body, digestion, emotions, sleep, energy, and lifestyle"
     )
+
+
+def test_topic_guard_allows_knowledge_base_overview():
+    from app.services.topic_guard import _has_direct_domain_signal, _normalize
+
+    assert _has_direct_domain_signal(_normalize("Give me an overview of the main themes in this knowledge base"))

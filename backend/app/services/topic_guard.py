@@ -7,6 +7,8 @@ from typing import Any, Literal
 TopicGuardResult = Literal["allowed", "contextual", "blocked"]
 
 AYURVEDA_TERMS = {
+    # Meta questions about this assistant's own corpus ("overview of the knowledge base").
+    "knowledge base",
     "ayurveda",
     "ayurvedic",
     "vaidya",
