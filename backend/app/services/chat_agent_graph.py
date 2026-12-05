@@ -15,6 +15,7 @@ from app.models.session_upload import SessionUpload
 from app.services.answer_service import AnswerService, split_followups
 from app.services.auth import AuthUser, verify_session_user
 from app.services.chat_models import RetrievalPlan, UploadContext, agent_step
+from app.cache import response_cache
 from app.services import chat_memory
 from app.services.chat_intents import (
     is_serious_question,
@@ -52,7 +53,7 @@ _HEALTH_HINT = re.compile(
     r"joint|back|throat|cleanse|massage|yoga|breath\w*)\b",
     re.I,
 )
-_NOISE_KINDS = {"smalltalk", "gibberish", "spam", "abusive", "too_long", "injection", "offtopic", "no_info"}
+_NOISE_KINDS = {"smalltalk", "gibberish", "spam", "abusive", "too_long", "injection", "offtopic", "no_info", "ownfacts"}
 
 
 COMPLEX_MARKERS = {
@@ -115,6 +116,7 @@ class ChatGraphState(TypedDict, total=False):
     followups: list[str]
     extras: dict[str, Any]
     tool_steps: int
+    cached: bool  # answer replayed from the response cache
     steps: list[dict[str, str]]
     # Streaming only: callback(event, data) fired as agent steps happen.
     emit: Callable[[str, dict[str, Any]], None]
@@ -488,9 +490,19 @@ class ChatAgentGraph:
         """
         with_quality = getattr(self.retrieval, "retrieve_with_quality", None)
         if with_quality is not None:
-            if original and original != query:
-                return with_quality(query, secondary, session_id, extra_queries=[original])
-            return with_quality(query, secondary, session_id)
+            extra = [original] if original and original != query else None
+            cacheable = not secondary  # upload context makes a search request specific
+            if cacheable:
+                hit = response_cache.get_retrieval(query, extra)
+                if hit is not None:
+                    return hit
+            if extra:
+                result = with_quality(query, secondary, session_id, extra_queries=extra)
+            else:
+                result = with_quality(query, secondary, session_id)
+            if cacheable:
+                response_cache.put_retrieval(query, extra, *result)
+            return result
         context, sources = self.retrieval.retrieve(query, secondary, session_id)
         return context, sources, "strong", []
 
@@ -517,7 +529,41 @@ class ChatAgentGraph:
                 )
                 state["reply_kind"] = "no_info"
 
+    def _try_cache_hit(self, state: ChatGraphState) -> bool:
+        """Replay a cached answer for a context-free question; False means do the real work."""
+        if not response_cache.context_free(state):
+            return False
+        hit = response_cache.get_response(state["plan"].query, state.get("lang") or "en")
+        if not hit or not str(hit.get("answer") or "").strip():
+            return False
+        state["answer"] = hit["answer"]
+        state["sources"] = hit.get("sources") or []
+        state["context"] = ""
+        state["followups"] = hit.get("followups") or []
+        state["retrieval_quality"] = hit.get("quality") or "strong"
+        state["suggestions"] = hit.get("suggestions") or []
+        state["reply_kind"] = ""
+        state["cached"] = True
+        state["supplement"] = None
+        self._append_step(state, "answer", "Preparing answer")
+        return True
+
+    def _store_response(self, state: ChatGraphState) -> None:
+        if state.get("cached"):
+            return
+        # Only first-turn answers are stored: with earlier turns in the prompt the
+        # model may echo private conversation details, and the entry is shared.
+        # Reading a cached answer stays allowed in any turn.
+        if len(state.get("trimmed_messages") or []) > 1:
+            return
+        try:
+            response_cache.put_response(state["plan"].query, state.get("lang") or "en", state)  # type: ignore[arg-type]
+        except Exception:  # pragma: no cover - a cache problem never breaks a reply
+            pass
+
     def _fast_tools(self, state: ChatGraphState) -> ChatGraphState:
+        if self._try_cache_hit(state):
+            return state
         trace_id = state["trace_id"]
         session_id = state["session_id"]
         upload_ctx = state["upload_ctx"]
@@ -547,6 +593,8 @@ class ChatAgentGraph:
         return state
 
     def _bounded_tool_loop(self, state: ChatGraphState) -> ChatGraphState:
+        if self._try_cache_hit(state):
+            return state
         trace_id = state["trace_id"]
         session_id = state["session_id"]
         upload_ctx = state["upload_ctx"]
@@ -578,6 +626,8 @@ class ChatAgentGraph:
         return state
 
     def _generate_answer(self, state: ChatGraphState) -> ChatGraphState:
+        if state.get("cached"):
+            return state
         trace_id = state["trace_id"]
         session_id = state["session_id"]
         supplement = "\n\n".join(state["supplement_parts"]).strip() or None
@@ -622,4 +672,5 @@ class ChatAgentGraph:
             state["db"].refresh(state["user_row"])
             state["db"].refresh(assistant_row)
         state["assistant_row"] = assistant_row
+        self._store_response(state)
         return state

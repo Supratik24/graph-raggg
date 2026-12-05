@@ -196,6 +196,12 @@ def build_knowledge_base(
     sidecar.parent.mkdir(parents=True, exist_ok=True)
     sidecar.write_text(json.dumps(reports, ensure_ascii=False), encoding="utf-8")
     kg.save()
+    try:  # answers/searches cached against the old index are now stale
+        from app.cache.response_cache import clear_caches
+
+        clear_caches()
+    except Exception:
+        logger.warning("could not clear chat caches after build", exc_info=True)
     result = {
         "nodes": kg.g.number_of_nodes(),
         "edges": kg.g.number_of_edges(),

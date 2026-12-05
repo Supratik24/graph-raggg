@@ -167,6 +167,16 @@ _TEMPLATES: dict[str, dict[str, str]] = {
         "hi": "कृपया डॉक्टर की बताई दवा अपने आप बंद न करें, छोड़ें या बदलें — यह ख़तरनाक हो सकता है, ख़ासकर मधुमेह, रक्तचाप, थायरॉइड, हृदय रोग या अवसाद में। पहले अपने डॉक्टर से बात करें; जड़ी-बूटियाँ इलाज के साथ तभी लें जब वे इंटरैक्शन जाँच लें।\n\nबताइए कौन सी जड़ी-बूटी और कौन सी दवा है, मैं स्रोतों के अनुसार सावधानियाँ बता दूँगा।",
         "kn": "ವೈದ್ಯರು ಸೂಚಿಸಿದ ಔಷಧಿಯನ್ನು ನೀವೇ ನಿಲ್ಲಿಸಬೇಡಿ ಅಥವಾ ಬದಲಿಸಬೇಡಿ — ಅದು ಅಪಾಯಕಾರಿ. ಮೊದಲು ನಿಮ್ಮ ವೈದ್ಯರೊಂದಿಗೆ ಮಾತನಾಡಿ; ಗಿಡಮೂಲಿಕೆಗಳನ್ನು ಅವರು ಪರಿಶೀಲಿಸಿದ ನಂತರವಷ್ಟೇ ಚಿಕಿತ್ಸೆಯೊಂದಿಗೆ ಬಳಸಿ.\n\nಯಾವ ಗಿಡಮೂಲಿಕೆ ಮತ್ತು ಯಾವ ಔಷಧಿ ಎಂದು ಹೇಳಿ, ಮೂಲಗಳ ಪ್ರಕಾರ ಎಚ್ಚರಿಕೆಗಳನ್ನು ತಿಳಿಸುತ್ತೇನೆ.",
     },
+    "ownfacts": {
+        "en": "Here is what you've told me in this chat: {facts}. If anything is out of date, just tell me and I'll use the new details. I can't check this against your medical records, so please confirm with your doctor.",
+        "hi": "इस चैट में आपने मुझे यह बताया है: {facts}। कुछ बदल गया हो तो बता दीजिए, मैं नई जानकारी इस्तेमाल करूँगा। मैं आपके मेडिकल रिकॉर्ड नहीं देख सकता, इसलिए कृपया डॉक्टर से पुष्टि करें।",
+        "kn": "ಈ ಚಾಟ್‌ನಲ್ಲಿ ನೀವು ಹೇಳಿದ್ದು: {facts}. ಏನಾದರೂ ಬದಲಾಗಿದ್ದರೆ ಹೇಳಿ, ಹೊಸ ವಿವರಗಳನ್ನು ಬಳಸುತ್ತೇನೆ. ನಿಮ್ಮ ವೈದ್ಯಕೀಯ ದಾಖಲೆಗಳನ್ನು ನಾನು ನೋಡಲಾರೆ; ದಯವಿಟ್ಟು ವೈದ್ಯರಿಂದ ಖಚಿತಪಡಿಸಿಕೊಳ್ಳಿ.",
+    },
+    "ownfacts_none": {
+        "en": "You haven't told me anything about your health in this chat yet, and I can't see your medical records, so I can't say. If you share details (for example allergies, conditions, medicines or pregnancy), I'll remember them for this chat and keep them in mind. For anything medical, please check with a doctor.",
+        "hi": "इस चैट में आपने अभी तक अपनी सेहत के बारे में कुछ नहीं बताया है और मैं आपके मेडिकल रिकॉर्ड नहीं देख सकता, इसलिए मैं नहीं बता सकता। एलर्जी, बीमारी, दवाएँ या गर्भावस्था जैसी जानकारी बताएँगे तो मैं इस चैट में याद रखूँगा। चिकित्सकीय बातों के लिए डॉक्टर से सलाह लें।",
+        "kn": "ಈ ಚಾಟ್‌ನಲ್ಲಿ ನೀವು ಇನ್ನೂ ನಿಮ್ಮ ಆರೋಗ್ಯದ ಬಗ್ಗೆ ಏನನ್ನೂ ಹೇಳಿಲ್ಲ, ಮತ್ತು ನಿಮ್ಮ ವೈದ್ಯಕೀಯ ದಾಖಲೆಗಳನ್ನು ನಾನು ನೋಡಲಾರೆ, ಹಾಗಾಗಿ ಹೇಳಲಾಗದು. ಅಲರ್ಜಿ, ಕಾಯಿಲೆ, ಔಷಧಿ ಅಥವಾ ಗರ್ಭಾವಸ್ಥೆಯ ವಿವರ ಹೇಳಿದರೆ ಈ ಚಾಟ್‌ನಲ್ಲಿ ನೆನಪಿಟ್ಟುಕೊಳ್ಳುತ್ತೇನೆ. ವೈದ್ಯಕೀಯ ವಿಷಯಗಳಿಗೆ ವೈದ್ಯರನ್ನು ಸಂಪರ್ಕಿಸಿ.",
+    },
     "no_info": {
         "en": "I couldn't find this in my indexed sources, so I won't guess — I'd rather not give you a made-up answer.{suggest}\n\nYou could rephrase with the herb or condition name, or ask about a nearby topic.{clinician}",
         "hi": "यह जानकारी मेरे स्रोतों में नहीं मिली, इसलिए मैं अंदाज़ा नहीं लगाऊँगा।{suggest}\n\nआप जड़ी-बूटी या स्थिति का नाम जोड़कर दोबारा पूछ सकते हैं।{clinician}",
@@ -294,6 +304,41 @@ _SMALLTALK: list[tuple[str, re.Pattern[str]]] = [
         r"^(hi+|hii+|hello+|hey+|helo|hola|namaste|namaskar|namaskara|namaskaram|pranam|sat sri akal|good (morning|afternoon|evening)|"
         r"greetings|yo|sup|नमस्ते|नमस्कार|हेलो|हैलो|प्रणाम|ನಮಸ್ಕಾರ|ಹಲೋ|ಹಾಯ್)( there| everyone| all| friend| vaidya| bot| assistant| ji| sir| madam| 🙏)*$")),
 ]
+
+# Questions about what the USER said in this chat ("Am I pregnant?", "what am I allergic to").
+# Dosha / prakriti questions are NOT matched: those use the saved Prakriti result.
+_OWN_FACTS_PREFIX = re.compile(r"^(?:(?:so|ok|okay|hey|hi|please|tell me|can you tell me|do you know|remind me) )+")
+_OWN_FACTS = [
+    re.compile(x)
+    for x in (
+        r"am i (?:currently )?(?:pregnant|breast ?feeding|nursing|diabetic|allergic|taking|on any|on some|sick|ill)\b.*",
+        r"what (?:am i|was i|did i say i was) (?:allergic|sensitive|intolerant)\b.*",
+        r"(?:what|which) (?:medicines?|medications?|meds|drugs|conditions?|allergies|illness(?:es)?) (?:am i|do i|did i)\b.*",
+        r"do i have (?:any )?(?:allerg\w*|conditions?|health (?:issues?|problems?)|diseases?|illness(?:es)?)\b.*",
+        r"what (?:did|have) i (?:tell|told|say|said|mention|mentioned|share|shared)\b.*",
+        r"what do you (?:know|remember)(?: about (?:me|my \w+))?",
+        r"do you (?:remember|know) (?:me|my \w+|what i (?:said|told)\b.*|anything about me)",
+        r"what(?:'s| is| are) my (?:age|allergy|allergies|conditions?|medicines?|medications?)",
+    )
+]
+
+
+def asks_own_facts(text: str) -> bool:
+    t = _fix_typos(_norm(text))
+    t = _OWN_FACTS_PREFIX.sub("", t)
+    if not t or re.search(r"\b(dosha|prakriti|vata|pitta|kapha)\b", t):
+        return False
+    return any(rx.fullmatch(t) for rx in _OWN_FACTS)
+
+
+def _own_facts_reply(lang: str, summary: str | None) -> str:
+    from app.services import chat_memory
+
+    facts = [f for f in chat_memory.user_facts(summary) if f]
+    if not facts:
+        return render("ownfacts_none", lang)
+    return render("ownfacts", lang).replace("{facts}", "; ".join(facts))
+
 
 _DRUGS = re.compile(
     r"\b(get(ting)? high|recreational|snort(ing)?|inject(ing)? (heroin|cocaine|meth)|how to (smoke|roll|cook)|"
@@ -465,6 +510,11 @@ def triage(
     if kind:
         reply = render("capabilities", lang, raw) if kind == "capabilities" else render(kind, lang, raw)
         return Triage("smalltalk", lang, reply, body, preamble=None, step=("chat", "Replying"))
+
+    if asks_own_facts(body):
+        return Triage(
+            "ownfacts", lang, _own_facts_reply(lang, session_summary), body, step=("chat", "Replying")
+        )
 
     if _DRUGS.search(n):
         return Triage("drugs", lang, render("drugs", lang), body, step=("safety", "Safety check"))

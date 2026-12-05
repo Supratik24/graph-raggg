@@ -91,5 +91,13 @@ class Settings(BaseSettings):
 
     chromadb_upsert_batch_size: int = 4500
 
+    # Chat caches (Redis; fail-open). See app/cache/response_cache.py.
+    response_cache_enabled: bool = True
+    response_cache_ttl_seconds: int = 86_400
+    retrieval_cache_ttl_seconds: int = 3_600
+    cache_max_value_bytes: int = 65_536
+    cache_stream_chunk_chars: int = 24
+    cache_stream_delay_ms: int = 12  # pacing when replaying a cached answer
+
 
 settings = Settings()

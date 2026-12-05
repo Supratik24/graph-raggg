@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import datetime
@@ -10,6 +11,8 @@ from typing import Any
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from app.cache.response_cache import chunk_text
+from app.config import settings
 from app.services.answer_service import ensure_citation, split_followups
 from app.services.auth import AuthUser
 from app.services.chat_agent_graph import ChatAgentGraph
@@ -41,6 +44,7 @@ def _turn_meta(state: dict[str, Any]) -> dict[str, Any]:
         "quality": state.get("retrieval_quality"),  # strong | weak | none | null
         "suggestions": state.get("suggestions") or [],  # nearest known topics when coverage is weak/none
         "language": state.get("lang"),
+        "cached": bool(state.get("cached")),
     }
 
 
@@ -138,8 +142,16 @@ class ChatOrchestrator:
 
             canned = state.get("answer")  # refusal / language preference
             if canned is not None:
-                parts.append(canned)
-                yield ("token", {"text": canned})
+                if state.get("cached"):  # replay like a live answer, in small paced pieces
+                    delay = max(0, settings.cache_stream_delay_ms) / 1000
+                    for piece in chunk_text(canned):
+                        parts.append(piece)
+                        yield ("token", {"text": piece})
+                        if delay:
+                            time.sleep(delay)
+                else:
+                    parts.append(canned)
+                    yield ("token", {"text": canned})
                 final = canned
             else:
                 deltas = self.graph.begin_stream_answer(state)  # type: ignore[arg-type]
